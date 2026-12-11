@@ -33,6 +33,8 @@ def main(argv: list[str] | None = None) -> int:
             load_model=args.load_model,
             refit=args.refit,
             random_state=args.random_state,
+            n_iterations=args.n_iterations,
+            include_original=args.include_original,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
@@ -102,6 +104,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--refit",
         action="store_true",
         help="Fit a fresh model even when --load-model is supplied.",
+    )
+    parser.add_argument(
+        "--n-iterations",
+        type=int,
+        default=1,
+        help="Generate this many batches in sequence, returning only the last. Defaults to %(default)s.",
+    )
+    parser.add_argument(
+        "--include-original",
+        action="store_true",
+        help="Mix the original training rows with the preceding synthetic batch each round.",
     )
     return parser
 

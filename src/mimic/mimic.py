@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime, timezone
 import json
 import operator
@@ -763,7 +763,81 @@ class MIMIC(BaseEstimator, TransformerMixin):
         check_is_fitted(self, "calibration_scores_")
         return pd.DataFrame(self.calibration_scores_)
 
-    def sample(self, n_samples: int, condition=None, return_trace: bool = False, privacy_filter=None):
+    def sample(
+        self,
+        n_samples: int,
+        condition=None,
+        return_trace: bool = False,
+        privacy_filter=None,
+        *,
+        n_iterations: int = 1,
+        include_original: bool = False,
+    ):
+        """Generate a final batch of synthetic rows with the fitted model.
+
+        The first iteration draws from the training rows. Later iterations
+        draw from the immediately previous synthetic batch, optionally mixed
+        with the original training rows. Encoders and decoders are not refit.
+        If requested, the trace includes all iterations (one-based) for
+        multi-iteration calls. The privacy filter still uses the original
+        training rows as its reference; iteration is not a privacy guarantee.
+        """
+        check_is_fitted(self, "train_embeddings_")
+        if isinstance(n_iterations, (bool, np.bool_)):
+            raise ValueError("n_iterations must be a positive integer")
+        try:
+            n_iterations = operator.index(n_iterations)
+        except TypeError as exc:
+            raise ValueError("n_iterations must be a positive integer") from exc
+        if n_iterations < 1:
+            raise ValueError("n_iterations must be a positive integer")
+        if not isinstance(include_original, (bool, np.bool_)):
+            raise ValueError("include_original must be a bool")
+
+        result = self._sample_once(n_samples, condition, return_trace, privacy_filter)
+        previous = result[0] if return_trace else result
+        if n_iterations == 1 or previous.empty:
+            return result
+
+        if condition is not None and not set(condition).issubset(previous.columns):
+            raise ValueError("Iterative generation can only condition on modeled columns")
+
+        sampler = copy(self)
+        sampler._sampling_privacy_reference = self
+        sampler._sampling_original_count = len(self.train_X_) if include_original else 0
+        traces = [result[1].assign(generation_iteration=1, source_pool_size=len(self.train_X_))] if return_trace else None
+        seeds = np.random.SeedSequence(self.random_state)
+        seeds.spawn(1)  # Keep iteration streams distinct from the first pass.
+        for iteration in range(2, n_iterations + 1):
+            sampler.random_state = int(seeds.spawn(1)[0].generate_state(1)[0])
+            synthetic_embeddings = sampler.transform(previous)
+            synthetic = previous.copy(deep=False)
+            synthetic.index = pd.Index(
+                [("synthetic", iteration - 1, pos) for pos in range(len(previous))],
+                tupleize_cols=False,
+            )
+            if include_original:
+                sampler.train_X_ = pd.concat([self.train_X_, synthetic], sort=False)
+                sampler.train_embeddings_ = np.vstack([self.train_embeddings_, synthetic_embeddings])
+            else:
+                sampler.train_X_ = synthetic
+                sampler.train_embeddings_ = synthetic_embeddings
+            sampler.train_index_ = sampler.train_X_.index
+            if len(sampler.train_X_) > 1:
+                sampler.neighbour_index_ = sampler._fit_neighbours(sampler.train_embeddings_)
+            result = sampler._sample_once(n_samples, condition, return_trace, privacy_filter)
+            if return_trace:
+                previous, trace = result
+                traces.append(trace.assign(
+                    generation_iteration=iteration, source_pool_size=len(sampler.train_X_)
+                ))
+            else:
+                previous = result
+        if return_trace:
+            return previous, pd.concat(traces, ignore_index=True)
+        return previous
+
+    def _sample_once(self, n_samples, condition, return_trace, privacy_filter):
         check_is_fitted(self, "train_embeddings_")
         if isinstance(n_samples, (bool, np.bool_)):
             raise ValueError("n_samples must be a non-negative integer")
@@ -942,7 +1016,15 @@ class MIMIC(BaseEstimator, TransformerMixin):
                     anchor_candidates=anchor_candidates,
                     privacy_filter_enabled=True,
                 )
-                accepted, metrics = self._candidate_passes_privacy_filter(h_new, sources, privacy_filter)
+                reference = getattr(self, "_sampling_privacy_reference", self)
+                reference_sources = (
+                    sources if reference is self else {
+                        pos for pos in sources if pos < self._sampling_original_count
+                    }
+                )
+                accepted, metrics = reference._candidate_passes_privacy_filter(
+                    h_new, reference_sources, privacy_filter
+                )
                 trace.update(metrics)
                 trace["privacy_filter_accepted"] = bool(accepted)
                 if accepted:
@@ -2030,6 +2112,8 @@ class MIMIC(BaseEstimator, TransformerMixin):
         return int(rng.choice(candidates))
 
     def _training_neighbours_for(self, pos: int):
+        if len(self.train_X_) == 1:
+            return []
         index = self.neighbour_index_
         if hasattr(index, "training_neighbors"):
             return index.training_neighbors(pos)
@@ -2256,6 +2340,8 @@ def mimic_data(
     load_model=None,
     refit: bool = False,
     privacy_filter=None,
+    n_iterations: int = 1,
+    include_original: bool = False,
     **mimic_kwargs,
 ) -> pd.DataFrame:
     """Fit a default MIMIC model and return synthetic rows for ``df``.
@@ -2266,7 +2352,8 @@ def mimic_data(
     defaults such as ``random_state`` or ``columns``. Pass ``save_model`` to
     persist a freshly fitted model, or ``load_model`` to sample from a fitted
     local artifact without retraining. Use ``refit=True`` to fit a fresh model
-    even when ``load_model`` is supplied.
+    even when ``load_model`` is supplied. ``n_iterations`` and
+    ``include_original`` are forwarded to :meth:`MIMIC.sample`.
     """
 
     if load_model is not None and not refit:
@@ -2276,7 +2363,12 @@ def mimic_data(
         model.fit(df)
         if save_model is not None:
             model.save(save_model)
-    return model.sample(len(df) if n_samples is None else n_samples, privacy_filter=privacy_filter)
+    return model.sample(
+        len(df) if n_samples is None else n_samples,
+        privacy_filter=privacy_filter,
+        n_iterations=n_iterations,
+        include_original=include_original,
+    )
 
 
 sample = mimic_data

@@ -74,6 +74,33 @@ synthetic = model.sample(100)
 Higher capacity uses larger neural models and more training work. Start small,
 then increase it if model quality warrants the additional compute.
 
+### Repeat generation
+
+Use `n_iterations` to feed each generated batch into the next pass without
+refitting the model:
+
+```python
+synthetic_only = model.sample(100, n_iterations=4)
+mixed = model.sample(100, n_iterations=4, include_original=True)
+```
+
+Both calls start from the original training rows and return only the last
+100 generated rows. On later passes, the source pool is the previous 100 rows
+alone, or those 100 plus the original training rows with `include_original=True`.
+Earlier generated batches are never added to the pool. The count defaults to
+one; the switch defaults to off.
+
+The same options work in `mimic_data`, or at the command line:
+
+```bash
+mimic-data input.csv --n-iterations 4 --include-original
+```
+
+With `return_trace=True`, multi-pass calls return a trace for every pass, with
+a one-based `generation_iteration` and the `source_pool_size`. Iteration is
+not an anonymization guarantee. The optional nearest-neighbor filter still
+measures latent distances against the original fitted training rows.
+
 ## 3. Choose column roles
 
 Every input column must be assigned to exactly one role:

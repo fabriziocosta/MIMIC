@@ -5,6 +5,13 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+### Added
+
+- Iterative generation via `MIMIC.sample`, `mimic_data`, and the CLI. Each iteration
+  draws from only the preceding batch, optionally mixed with the original rows.
+
 ## [0.2.0] - 2026-11-23
 
 ### Added
