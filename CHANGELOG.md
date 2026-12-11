@@ -5,6 +5,13 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-11
+
+### Added
+
+- Follow the anchor's original ancestor across generation passes and optionally
+  report exact mean ancestor rank and nearest-ancestor percentage per pass.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added

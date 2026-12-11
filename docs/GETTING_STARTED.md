@@ -96,10 +96,37 @@ The same options work in `mimic_data`, or at the command line:
 mimic-data input.csv --n-iterations 4 --include-original
 ```
 
-With `return_trace=True`, multi-pass calls return a trace for every pass, with
-a one-based `generation_iteration` and the `source_pool_size`. Iteration is
-not an anonymization guarantee. The optional nearest-neighbor filter still
-measures latent distances against the original fitted training rows.
+### Measure ancestor identifiability
+
+```python
+synthetic, report = model.sample(
+    100, n_iterations=4, include_original=True, return_identifiability=True
+)
+print(report)
+```
+
+```bash
+mimic-data input.csv --n-iterations 4 --include-original --identifiability-report ranks.csv
+```
+
+Each generated row follows its anchor A back to an original row. Choosing
+an original anchor starts that lineage at the original row. A displacement's
+other two sources do not change the anchor's ancestry.
+
+The diagnostic re-encodes the decoded rows at each pass and measures
+Euclidean distance to every original row in the fitted embedding space.
+Ancestor rank is one plus the number of original rows strictly closer;
+ties share the best rank. The report gives the mean rank and percentage
+whose ancestor ranks first for each pass. This exact scan can be expensive
+for large tables, so it is opt-in and uses bounded-size distance blocks.
+
+For internal debugging, enable both flags to receive
+`(synthetic, trace, report)`. The trace includes original ancestor row
+positions and index labels and, if requested, individual ranks. Keep the
+trace and the fitted model private; they can contain original record
+identifiers or data. This report measures only anchor recovery under one
+distance metric, not anonymity or recovery of all source rows. It is separate
+from the optional nearest-neighbor generation filter.
 
 ## 3. Choose column roles
 

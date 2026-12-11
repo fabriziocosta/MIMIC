@@ -18,13 +18,25 @@ def main(argv: list[str] | None = None) -> int:
     if not input_path.exists():
         parser.error(f"input file does not exist: {input_path}")
 
+    output_path = Path(args.output) if args.output is not None else _default_output_path(input_path)
+    report_path = Path(args.identifiability_report) if args.identifiability_report else None
+    if report_path is not None:
+        if report_path.suffix.lower() != ".csv":
+            parser.error("--identifiability-report must name a .csv file")
+        if report_path.resolve() in {input_path.resolve(), output_path.resolve()}:
+            parser.error("--identifiability-report must be separate from the input and generated output")
+        if args.save_model and report_path.resolve() == Path(args.save_model).resolve():
+            parser.error("--identifiability-report must be separate from the saved model")
+        if args.load_model and report_path.resolve() == Path(args.load_model).resolve():
+            parser.error("--identifiability-report must be separate from the loaded model")
+
     columns = _parse_columns(args.columns, parser)
     try:
         df = _read_frame(input_path)
     except ValueError as exc:
         parser.error(str(exc))
     try:
-        synthetic = mimic_data(
+        result = mimic_data(
             df,
             columns=columns,
             mode=args.mode,
@@ -35,16 +47,21 @@ def main(argv: list[str] | None = None) -> int:
             random_state=args.random_state,
             n_iterations=args.n_iterations,
             include_original=args.include_original,
+            return_identifiability=report_path is not None,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    output_path = Path(args.output) if args.output is not None else _default_output_path(input_path)
+    synthetic, report = result if report_path is not None else (result, None)
     try:
         _write_frame(synthetic, output_path)
-    except ValueError as exc:
+        if report_path is not None:
+            _write_frame(report, report_path)
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(f"Wrote {len(synthetic)} rows to {output_path}")
+    if report_path is not None:
+        print(f"Wrote ancestor-rank report to {report_path}")
     return 0
 
 
@@ -115,6 +132,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--include-original",
         action="store_true",
         help="Mix the original training rows with the preceding synthetic batch each round.",
+    )
+    parser.add_argument(
+        "--identifiability-report",
+        metavar="REPORT.csv",
+        help="Write mean ancestor rank and nearest-ancestor percentage per iteration.",
     )
     return parser
 

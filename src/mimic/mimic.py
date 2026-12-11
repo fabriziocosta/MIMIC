@@ -35,6 +35,7 @@ from .encoders import (
     SharedTargetEncoder,
 )
 from .policies import GenerationPolicy
+from .identifiability import ancestor_ranks, REPORT_COLUMNS
 from .neighbours import FastNeighborIndex
 
 
@@ -772,15 +773,20 @@ class MIMIC(BaseEstimator, TransformerMixin):
         *,
         n_iterations: int = 1,
         include_original: bool = False,
+        return_identifiability: bool = False,
     ):
         """Generate a final batch of synthetic rows with the fitted model.
 
         The first iteration draws from the training rows. Later iterations
         draw from the immediately previous synthetic batch, optionally mixed
         with the original training rows. Encoders and decoders are not refit.
-        If requested, the trace includes all iterations (one-based) for
-        multi-iteration calls. The privacy filter still uses the original
-        training rows as its reference; iteration is not a privacy guarantee.
+        ``return_trace`` appends an internal, per-row anchor-lineage trace.
+        ``return_identifiability`` appends an aggregate DataFrame per iteration
+        with mean ancestor rank and the percentage tied for nearest. If both
+        are requested, return ``(samples, trace, report)`` and include each
+        row's rank in the trace. Ranks compare the final decoded rows from
+        each pass to all original training rows in the fitted embedding space.
+        Neither this diagnostic nor iteration is a privacy guarantee.
         """
         check_is_fitted(self, "train_embeddings_")
         if isinstance(n_iterations, (bool, np.bool_)):
@@ -794,48 +800,86 @@ class MIMIC(BaseEstimator, TransformerMixin):
         if not isinstance(include_original, (bool, np.bool_)):
             raise ValueError("include_original must be a bool")
 
-        result = self._sample_once(n_samples, condition, return_trace, privacy_filter)
-        previous = result[0] if return_trace else result
-        if n_iterations == 1 or previous.empty:
-            return result
+        if not isinstance(return_identifiability, (bool, np.bool_)):
+            raise ValueError("return_identifiability must be a bool")
+        if n_iterations == 1 and not (return_trace or return_identifiability):
+            return self._sample_once(n_samples, condition, False, privacy_filter)
 
-        if condition is not None and not set(condition).issubset(previous.columns):
-            raise ValueError("Iterative generation can only condition on modeled columns")
-
+        track_lineage = return_trace or return_identifiability
         sampler = copy(self)
         sampler._sampling_privacy_reference = self
-        sampler._sampling_original_count = len(self.train_X_) if include_original else 0
-        traces = [result[1].assign(generation_iteration=1, source_pool_size=len(self.train_X_))] if return_trace else None
-        seeds = np.random.SeedSequence(self.random_state)
-        seeds.spawn(1)  # Keep iteration streams distinct from the first pass.
-        for iteration in range(2, n_iterations + 1):
-            sampler.random_state = int(seeds.spawn(1)[0].generate_state(1)[0])
-            synthetic_embeddings = sampler.transform(previous)
-            synthetic = previous.copy(deep=False)
-            synthetic.index = pd.Index(
-                [("synthetic", iteration - 1, pos) for pos in range(len(previous))],
-                tupleize_cols=False,
-            )
-            if include_original:
-                sampler.train_X_ = pd.concat([self.train_X_, synthetic], sort=False)
-                sampler.train_embeddings_ = np.vstack([self.train_embeddings_, synthetic_embeddings])
-            else:
-                sampler.train_X_ = synthetic
-                sampler.train_embeddings_ = synthetic_embeddings
-            sampler.train_index_ = sampler.train_X_.index
-            if len(sampler.train_X_) > 1:
-                sampler.neighbour_index_ = sampler._fit_neighbours(sampler.train_embeddings_)
-            result = sampler._sample_once(n_samples, condition, return_trace, privacy_filter)
-            if return_trace:
-                previous, trace = result
-                traces.append(trace.assign(
-                    generation_iteration=iteration, source_pool_size=len(sampler.train_X_)
-                ))
-            else:
-                previous = result
+        original_count = len(self.train_X_)
+        sampler._sampling_original_count = original_count
+        originals = np.arange(original_count) if track_lineage else None
+        lineage = originals
+        traces, report_rows = [], []
+        seeds = np.random.SeedSequence(self.random_state) if n_iterations > 1 else None
+        if seeds is not None:
+            seeds.spawn(1)
+        for iteration in range(1, n_iterations + 1):
+            if iteration > 1:
+                sampler.random_state = int(seeds.spawn(1)[0].generate_state(1)[0])
+                if not return_identifiability:
+                    embeddings = sampler.transform(previous)
+                synthetic = previous.copy(deep=False)
+                synthetic.index = pd.Index(
+                    [("synthetic", iteration - 1, pos) for pos in range(len(previous))],
+                    tupleize_cols=False,
+                )
+                sampler._sampling_original_count = original_count if include_original else 0
+                if include_original:
+                    sampler.train_X_ = pd.concat([self.train_X_, synthetic], sort=False)
+                    sampler.train_embeddings_ = np.vstack([self.train_embeddings_, embeddings])
+                    if track_lineage:
+                        lineage = np.concatenate([originals, ancestors])
+                else:
+                    sampler.train_X_ = synthetic
+                    sampler.train_embeddings_ = embeddings
+                    if track_lineage:
+                        lineage = ancestors
+                sampler.train_index_ = sampler.train_X_.index
+                if len(sampler.train_X_) > 1:
+                    sampler.neighbour_index_ = sampler._fit_neighbours(sampler.train_embeddings_)
+
+            result = sampler._sample_once(n_samples, condition, track_lineage, privacy_filter)
+            previous, trace = result if track_lineage else (result, None)
+            if previous.empty:
+                break
+            if n_iterations > 1 and condition is not None and not set(condition).issubset(previous.columns):
+                raise ValueError("Iterative generation can only condition on modeled columns")
+            if track_lineage:
+                generated = trace["trace_type"].eq("embedding")
+                indices = trace.loc[generated, "sample_index"].to_numpy(dtype=int)
+                positions = trace.loc[generated, "anchor_position"].to_numpy(dtype=int)
+                ancestors = np.empty(len(previous), dtype=np.intp)
+                ancestors[indices] = lineage[positions]
+                if return_identifiability:
+                    embeddings = sampler.transform(previous)
+                    ranks = ancestor_ranks(embeddings, self.train_embeddings_, ancestors)
+                    report_rows.append({
+                        "generation_iteration": iteration,
+                        "n_samples": len(previous),
+                        "mean_ancestor_rank": float(ranks.mean()),
+                        "ancestor_nearest_pct": float(100 * (ranks == 1).mean()),
+                    })
+                if return_trace:
+                    trace["ancestor_position"] = pd.Series(pd.NA, index=trace.index, dtype="Int64")
+                    trace["ancestor_index"] = pd.Series(None, index=trace.index, dtype=object)
+                    trace.loc[generated, "ancestor_position"] = ancestors[indices]
+                    trace.loc[generated, "ancestor_index"] = self.train_index_.take(ancestors[indices]).to_numpy()
+                    if return_identifiability:
+                        trace["ancestor_rank"] = pd.Series(pd.NA, index=trace.index, dtype="Int64")
+                        trace.loc[generated, "ancestor_rank"] = ranks[indices]
+                    if n_iterations > 1:
+                        trace = trace.assign(generation_iteration=iteration, source_pool_size=len(sampler.train_X_))
+                    traces.append(trace)
+
+        output = [previous]
         if return_trace:
-            return previous, pd.concat(traces, ignore_index=True)
-        return previous
+            output.append(pd.concat(traces, ignore_index=True) if traces else pd.DataFrame())
+        if return_identifiability:
+            output.append(pd.DataFrame(report_rows, columns=REPORT_COLUMNS))
+        return tuple(output) if len(output) > 1 else previous
 
     def _sample_once(self, n_samples, condition, return_trace, privacy_filter):
         check_is_fitted(self, "train_embeddings_")
@@ -1083,6 +1127,7 @@ class MIMIC(BaseEstimator, TransformerMixin):
         base_trace = {
             "trace_type": "embedding",
             "sample_index": sample_index,
+            "anchor_position": anchor_pos,
             "lambda": lam,
             "neighbour_mode": self.policy_.neighbour_mode,
             "condition": json.dumps(condition, sort_keys=True) if condition is not None else None,
@@ -2342,8 +2387,9 @@ def mimic_data(
     privacy_filter=None,
     n_iterations: int = 1,
     include_original: bool = False,
+    return_identifiability: bool = False,
     **mimic_kwargs,
-) -> pd.DataFrame:
+) -> pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]:
     """Fit a default MIMIC model and return synthetic rows for ``df``.
 
     This is the smallest public interface for one-shot generation. By default
@@ -2353,7 +2399,8 @@ def mimic_data(
     persist a freshly fitted model, or ``load_model`` to sample from a fitted
     local artifact without retraining. Use ``refit=True`` to fit a fresh model
     even when ``load_model`` is supplied. ``n_iterations`` and
-    ``include_original`` are forwarded to :meth:`MIMIC.sample`.
+    ``include_original`` and ``return_identifiability`` are forwarded to
+    :meth:`MIMIC.sample`.
     """
 
     if load_model is not None and not refit:
@@ -2368,6 +2415,7 @@ def mimic_data(
         privacy_filter=privacy_filter,
         n_iterations=n_iterations,
         include_original=include_original,
+        return_identifiability=return_identifiability,
     )
 
 

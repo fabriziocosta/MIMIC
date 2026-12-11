@@ -98,3 +98,64 @@ def test_iterative_convenience_function_and_cli(model, tmp_path):
                  "--n-iterations", "3", "--include-original"]) == 0
     expected = model.sample(len(frame), n_iterations=3, include_original=True)
     pd.testing.assert_frame_equal(pd.read_csv(output), expected, check_dtype=False)
+
+
+@pytest.mark.parametrize("include_original", [False, True])
+@pytest.mark.parametrize("method", ["smote", "displacement"])
+def test_ancestor_lineage_and_report_recover_from_decoded_rows(model, include_original, method):
+    # Deliberately duplicate display labels: ancestry must use row positions.
+    model.train_index_ = pd.Index(["same"] * len(model.train_X_))
+    model.train_X_.index = model.train_index_
+    model.policy_.method = method
+    original = np.asarray(model.train_embeddings_)
+    n = len(original)
+    kwargs = dict(include_original=include_original, return_trace=True, return_identifiability=True)
+    final, trace, report = model.sample(12, n_iterations=3, **kwargs)
+    assert report.generation_iteration.tolist() == [1, 2, 3]
+    assert report.n_samples.tolist() == [12, 12, 12]
+    assert (trace.ancestor_index == "same").all()
+    lineage = np.arange(n)
+    for iteration, phase in trace.groupby("generation_iteration"):
+        anchors = phase.anchor_position.to_numpy(dtype=int)
+        ancestors = lineage[anchors]
+        np.testing.assert_array_equal(phase.ancestor_position.astype(int), ancestors)
+        batch = final if iteration == 3 else model.sample(
+            12, n_iterations=iteration, include_original=include_original,
+        )
+        distance = np.linalg.norm(model.transform(batch)[:, None, :] - original, axis=2)
+        ancestor_dist = distance[np.arange(len(ancestors)), ancestors]
+        expected = 1 + ((distance < ancestor_dist[:, None]) &
+                        ~np.isclose(distance, ancestor_dist[:, None], rtol=1e-12, atol=0)).sum(axis=1)
+        np.testing.assert_array_equal(phase.ancestor_rank.astype(int), expected)
+        assert report.iloc[iteration - 1].mean_ancestor_rank == pytest.approx(expected.mean())
+        assert report.iloc[iteration - 1].ancestor_nearest_pct == pytest.approx(100 * (expected == 1).mean())
+        lineage = np.r_[np.arange(n), ancestors] if include_original else ancestors
+
+
+def test_exact_ancestor_rank_counts_ties_and_all_reference_blocks():
+    from mimic.identifiability import ancestor_ranks
+
+    original = np.array([[0.0], [2.0], [2.0], [5.0], [100.0]])
+    rows = np.array([[2.0], [1.0], [2.0], [0.0]])
+    np.testing.assert_array_equal(
+        ancestor_ranks(rows, original, [2, 0, 0, 4], query_block_size=2, reference_block_size=2),
+        [1, 1, 3, 5],
+    )
+
+
+def test_report_only_cli_and_empty_result(model, tmp_path):
+    source, output, report_path = [tmp_path / name for name in ("input.csv", "output.csv", "ranks.csv")]
+    model_path = tmp_path / "model.joblib"
+    model.train_X_.to_csv(source, index=False)
+    model.save(model_path)
+    args = [str(source), "-o", str(output), "--load-model", str(model_path), "--n-iterations", "2"]
+    assert main(args + ["--identifiability-report", str(report_path)]) == 0
+    expected, report = model.sample(len(model.train_X_), n_iterations=2, return_identifiability=True)
+    pd.testing.assert_frame_equal(pd.read_csv(report_path), report, check_dtype=False)
+    pd.testing.assert_frame_equal(pd.read_csv(output), expected, check_dtype=False)
+    assert "ancestor_index" not in pd.read_csv(report_path)
+    with pytest.raises(SystemExit):
+        main(args + ["--identifiability-report", str(output)])
+    empty, empty_report = model.sample(0, return_identifiability=True, n_iterations=3)
+    assert empty.empty and empty_report.empty
+    assert list(empty_report) == list(report)
