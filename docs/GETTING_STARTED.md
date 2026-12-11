@@ -154,6 +154,38 @@ from `privacy_filter`; neither alone guarantees privacy.
 mimic-data input.csv --n-iterations 4 --exclude-ancestor-top-k 3 --ancestor-max-retries 32 --identifiability-report ranks.csv
 ```
 
+### Require a minimum distance from every original
+
+```python
+samples, report = model.sample(
+    100, n_iterations=4, exclude_ancestor_top_k=3,
+    min_distance_k=2, distance_numeric_weight=0.5, return_identifiability=True,
+)
+```
+
+`min_distance_k=2` calibrates the floor to the mean distance from each
+original row to its second-nearest **other** original row. Each decoded
+candidate must be at least that far from **its closest original**, not just
+its second-nearest original or its known ancestor. Alternatively set
+`min_neighbor_distance` to a positive absolute floor in the same units.
+Both options default to off and are mutually exclusive.
+
+The distance combines root-mean-square Euclidean distance after standardizing
+regression columns using the training data, and the fraction of classification
+columns that differ (normalized Manhattan distance on one-hot columns).
+The default is half of each, or full weight on the available block if the
+other is absent. Numeric missing values use the training median; categorical
+missing values are treated as their own level. This is a separate metric
+from the fitted-space ancestor ranks. Both active checks must pass within
+one shared refill budget. The report includes the floor, achieved minimum
+distance, and rejection counts by filter, which can overlap. Exact
+calibration compares training rows pairwise; it can be expensive for large
+tables. The result is a distance guarantee in this metric, not anonymity.
+
+```bash
+mimic-data input.csv --n-iterations 4 --exclude-ancestor-top-k 3 --min-distance-k 2 --identifiability-report ranks.csv
+```
+
 ## 3. Choose column roles
 
 Every input column must be assigned to exactly one role:

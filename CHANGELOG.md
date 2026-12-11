@@ -5,6 +5,14 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-11
+
+### Added
+
+- Reject final rows too close to any original using an exact mixed-type
+  distance and a calibrated or explicit floor. All enabled filters share
+  the same retry budget.
+
 ## [0.2.7] - 2026-12-11
 
 ### Added

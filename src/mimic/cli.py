@@ -20,7 +20,9 @@ def main(argv: list[str] | None = None) -> int:
 
     output_path = Path(args.output) if args.output is not None else _default_output_path(input_path)
     report_path = Path(args.identifiability_report) if args.identifiability_report else None
-    collect_report = report_path is not None or args.exclude_ancestor_top_k is not None
+    has_distance_filter = args.min_distance_k is not None or args.min_neighbor_distance is not None
+    filtered = args.exclude_ancestor_top_k is not None or has_distance_filter
+    collect_report = report_path is not None or filtered
     if report_path is not None:
         if report_path.suffix.lower() != ".csv":
             parser.error("--identifiability-report must name a .csv file")
@@ -51,6 +53,9 @@ def main(argv: list[str] | None = None) -> int:
             return_identifiability=collect_report,
             exclude_ancestor_top_k=args.exclude_ancestor_top_k,
             ancestor_max_retries=args.ancestor_max_retries,
+            min_distance_k=args.min_distance_k,
+            min_neighbor_distance=args.min_neighbor_distance,
+            distance_numeric_weight=args.distance_numeric_weight,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
@@ -63,13 +68,15 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(f"Wrote {len(synthetic)} rows to {output_path}")
-    if args.exclude_ancestor_top_k is not None and not report.empty:
+    if filtered and not report.empty:
         final = report.iloc[-1]
         print(
-            f"Ancestor filter kept {len(synthetic)} of {int(final.n_candidates)} final candidates "
+            f"Final filter kept {len(synthetic)} of {int(final.n_candidates)} final candidates "
             f"after {int(final.n_retry_rounds)} retry rounds; "
             f"{int(final.n_generated_total)} rows generated across all passes."
         )
+    if has_distance_filter and not report.empty:
+        print(f"Distance floor: {final.distance_floor:.6g}; closest retained: {final.closest_original_distance_min:.6g}.")
     if report_path is not None:
         print(f"Wrote ancestor-rank report to {report_path}")
     return 0
@@ -160,6 +167,19 @@ def _build_parser() -> argparse.ArgumentParser:
         default=32,
         metavar="N",
         help="Maximum additional draws to refill a filtered final batch (default: %(default)s).",
+    )
+    distance = parser.add_mutually_exclusive_group()
+    distance.add_argument(
+        "--min-distance-k", type=int, metavar="K",
+        help="Minimum distance to any original, calibrated to the mean kth-other-original distance.",
+    )
+    distance.add_argument(
+        "--min-neighbor-distance", type=float, metavar="DISTANCE",
+        help="Use this positive absolute distance floor instead of calibrating it from K.",
+    )
+    parser.add_argument(
+        "--distance-numeric-weight", type=float, default=0.5,
+        help="Numeric share of mixed distance when both feature types are present (default: %(default)s).",
     )
     return parser
 
