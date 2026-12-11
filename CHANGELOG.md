@@ -5,6 +5,13 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-11
+
+### Added
+
+- Benchmark matched-size top-2, top-3, and top-4 ancestor exclusion with
+  refill, recovery metrics, and utility comparisons on the Adult holdout.
+
 ## [0.2.6] - 2026-12-11
 
 ### Changed
