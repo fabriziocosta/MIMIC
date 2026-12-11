@@ -20,6 +20,7 @@ def main(argv: list[str] | None = None) -> int:
 
     output_path = Path(args.output) if args.output is not None else _default_output_path(input_path)
     report_path = Path(args.identifiability_report) if args.identifiability_report else None
+    collect_report = report_path is not None or args.exclude_ancestor_top_k is not None
     if report_path is not None:
         if report_path.suffix.lower() != ".csv":
             parser.error("--identifiability-report must name a .csv file")
@@ -47,13 +48,14 @@ def main(argv: list[str] | None = None) -> int:
             random_state=args.random_state,
             n_iterations=args.n_iterations,
             include_original=args.include_original,
-            return_identifiability=report_path is not None,
+            return_identifiability=collect_report,
             exclude_ancestor_top_k=args.exclude_ancestor_top_k,
+            ancestor_max_retries=args.ancestor_max_retries,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
-    synthetic, report = result if report_path is not None else (result, None)
+    synthetic, report = result if collect_report else (result, None)
     try:
         _write_frame(synthetic, output_path)
         if report_path is not None:
@@ -61,8 +63,13 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(f"Wrote {len(synthetic)} rows to {output_path}")
-    if args.exclude_ancestor_top_k is not None:
-        print(f"Ancestor filter rejected {len(df) - len(synthetic)} of {len(df)} candidates; no refill.")
+    if args.exclude_ancestor_top_k is not None and not report.empty:
+        final = report.iloc[-1]
+        print(
+            f"Ancestor filter kept {len(synthetic)} of {int(final.n_candidates)} final candidates "
+            f"after {int(final.n_retry_rounds)} retry rounds; "
+            f"{int(final.n_generated_total)} rows generated across all passes."
+        )
     if report_path is not None:
         print(f"Wrote ancestor-rank report to {report_path}")
     return 0
@@ -73,7 +80,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="mimic-data",
         description=(
             "Fit MIMIC on a tabular data file and write a synthetic dataset with "
-            "the same number of rows before optional filtering. CSV, Parquet, and Excel are supported."
+            "the same number of rows. CSV, Parquet, and Excel are supported."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -146,6 +153,13 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         metavar="K",
         help="Discard final rows whose anchor is among the K nearest original rows. Default: off.",
+    )
+    parser.add_argument(
+        "--ancestor-max-retries",
+        type=int,
+        default=32,
+        metavar="N",
+        help="Maximum additional draws to refill a filtered final batch (default: %(default)s).",
     )
     return parser
 

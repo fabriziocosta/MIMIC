@@ -5,6 +5,14 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-11
+
+### Changed
+
+- Refill final rows rejected by the optional ancestor filter until the requested
+  size is reached or the retry budget is exhausted. Report both the number of
+  decoded final candidates and the total across all passes.
+
 ## [0.2.5] - 2026-12-11
 
 ### Added

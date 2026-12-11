@@ -132,7 +132,8 @@ from the optional nearest-neighbor generation filter.
 
 ```python
 samples, report = model.sample(
-    100, n_iterations=4, exclude_ancestor_top_k=3, return_identifiability=True
+    100, n_iterations=4, exclude_ancestor_top_k=3, ancestor_max_retries=32,
+    return_identifiability=True
 )
 ```
 
@@ -140,14 +141,17 @@ samples, report = model.sample(
 is discarded if its tracked original anchor ranks first, second, or third
 among all originals, counting ties at the cutoff as rejected. The check is
 on decoded rows after the final pass only, using their re-encoded distances.
-Batches are not refilled: the example may return fewer than 100 rows,
-including zero. The report shows candidate and rejection counts and
-summarizes the retained rows. A trace keeps all attempts and marks which
-final rows passed. This is separate from `privacy_filter` and neither
-filter alone guarantees privacy.
+Rejected slots are redrawn from the same final-round source pool. The
+retry limit counts additional draws of the remaining slots; zero means only
+the initial batch is tried. If the limit is exhausted, the call raises an
+error with the counts instead of returning a short batch. The report shows
+final candidates, rejections, retry rounds, and the total decoded row count
+across all passes (not internal latent proposals). A trace keeps rejected
+attempts and maps accepted candidates to their output rows. This is separate
+from `privacy_filter`; neither alone guarantees privacy.
 
 ```bash
-mimic-data input.csv --n-iterations 4 --exclude-ancestor-top-k 3 --identifiability-report ranks.csv
+mimic-data input.csv --n-iterations 4 --exclude-ancestor-top-k 3 --ancestor-max-retries 32 --identifiability-report ranks.csv
 ```
 
 ## 3. Choose column roles

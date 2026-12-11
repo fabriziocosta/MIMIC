@@ -163,33 +163,67 @@ def test_report_only_cli_and_empty_result(model, tmp_path):
 
 @pytest.mark.parametrize("n_iterations", [1, 3])
 @pytest.mark.parametrize("include_original", [False, True])
-def test_ancestor_exclusion_is_inclusive_and_final_only(model, n_iterations, include_original):
+def test_filter_refills_only_the_final_batch(model, n_iterations, include_original, monkeypatch):
     opts = dict(n_iterations=n_iterations, include_original=include_original,
-                return_trace=True, return_identifiability=True)
-    original, original_trace, original_report = model.sample(24, **opts)
-    original_final = (
-        original_trace[original_trace.generation_iteration.eq(n_iterations)]
-        if n_iterations > 1 else original_trace
-    )
-    for k in (1, 2, 3, len(model.train_X_)):
-        got, trace, report = model.sample(24, **opts, exclude_ancestor_top_k=k)
-        final = trace[trace.generation_iteration.eq(n_iterations)] if n_iterations > 1 else trace
-        keep = original_final.ancestor_rank.to_numpy(dtype=int) > k
-        np.testing.assert_array_equal(final.ancestor_filter_accepted, keep)
-        np.testing.assert_array_equal(final.ancestor_rank, original_final.ancestor_rank)
-        pd.testing.assert_frame_equal(got, original.iloc[keep])
-        bare = model.sample(24, n_iterations=n_iterations, include_original=include_original,
-                            exclude_ancestor_top_k=k)
-        pd.testing.assert_frame_equal(got, bare)
-        assert report.iloc[-1].n_candidates == 24
-        assert report.iloc[-1].n_rejected == 24 - len(got)
-        assert report.iloc[-1].n_samples == len(got)
-        assert report.iloc[-1].ancestor_nearest_pct == 0 if len(got) else pd.isna(
-            report.iloc[-1].ancestor_nearest_pct
-        )
-        if n_iterations > 1:
-            assert trace[trace.generation_iteration.lt(n_iterations)].ancestor_filter_accepted.isna().all()
-            pd.testing.assert_frame_equal(report.iloc[:-1][original_report.columns], original_report.iloc[:-1])
+                return_trace=True, return_identifiability=True, condition={"group": "a"})
+    calls, draw_sizes = [], []
+    original_draw = MIMIC._sample_once
+
+    def draw(self, size, condition, return_trace, privacy_filter):
+        draw_sizes.append((size, self.random_state, self.train_index_.copy()))
+        return original_draw(self, size, condition, return_trace, privacy_filter)
+
+    def rank(query, reference, ancestors):
+        assert reference is model.train_embeddings_
+        calls.append(len(query))
+        if len(calls) < n_iterations:
+            return np.ones(len(query), dtype=int)
+        if len(calls) == n_iterations:
+            # K=2 rejects ranks one and two, including the cutoff itself.
+            return np.r_[np.ones(4, dtype=int), np.full(3, 2), np.full(5, 3)]
+        return np.full(len(query), 3)
+
+    monkeypatch.setattr(MIMIC, "_sample_once", draw)
+    monkeypatch.setattr("mimic.mimic.ancestor_ranks", rank)
+    got, trace, report = model.sample(12, **opts, exclude_ancestor_top_k=2, ancestor_max_retries=1)
+    final = trace[trace.generation_iteration.eq(n_iterations)] if n_iterations > 1 else trace
+    assert len(got) == 12 and got.group.eq("a").all()
+    assert calls == [12] * n_iterations + [7]
+    assert [size for size, _, _ in draw_sizes] == calls
+    assert draw_sizes[-2][1] != draw_sizes[-1][1]
+    assert draw_sizes[-2][2].equals(draw_sizes[-1][2])
+    assert model.random_state == 42
+    assert len(final) == 19 and final.sample_index.nunique() == 19
+    assert final.ancestor_filter_retry.tolist() == [0] * 12 + [1] * 7
+    assert final.ancestor_filter_accepted.tolist() == [False] * 7 + [True] * 12
+    assert final.loc[final.ancestor_filter_accepted, "output_index"].tolist() == list(range(12))
+    assert final.loc[~final.ancestor_filter_accepted, "output_index"].isna().all()
+    last = report.iloc[-1]
+    assert last.n_candidates == 19 and last.n_rejected == 7 and last.n_retry_rounds == 1
+    assert last.n_samples == 12 and last.n_generated_total == 12 * (n_iterations - 1) + 19
+    assert last.mean_ancestor_rank == 3 and last.ancestor_nearest_pct == 0
+    if n_iterations > 1:
+        assert trace[trace.generation_iteration.lt(n_iterations)].ancestor_filter_accepted.isna().all()
+
+
+def test_filter_retry_budget_exhaustion_is_explicit(model, monkeypatch):
+    calls = []
+
+    def rank(query, *args):
+        calls.append(len(query))
+        return np.ones(len(query), dtype=int)
+
+    monkeypatch.setattr("mimic.mimic.ancestor_ranks", rank)
+    with pytest.raises(ValueError, match="kept 0 of 4.*12 final candidates.*2 retry rounds"):
+        model.sample(4, exclude_ancestor_top_k=1, ancestor_max_retries=2)
+    assert calls == [4, 4, 4]
+    with pytest.raises(ValueError, match="kept 0 of 4.*4 final candidates.*0 retry rounds"):
+        model.sample(4, exclude_ancestor_top_k=1, ancestor_max_retries=0)
+    with pytest.raises(ValueError, match="rejects every possible rank"):
+        model.sample(4, exclude_ancestor_top_k=len(model.train_X_))
+    for invalid in (-1, True, 2.0):
+        with pytest.raises(ValueError, match="ancestor_max_retries"):
+            model.sample(4, exclude_ancestor_top_k=1, ancestor_max_retries=invalid)
 
 
 def test_ancestor_exclusion_accepts_none_rejects_invalid_k(model):
@@ -208,11 +242,13 @@ def test_ancestor_filter_cli_and_wrapper(model, tmp_path):
     model.train_X_.to_csv(source, index=False)
     model.save(model_path)
     args = [str(source), "-o", str(output), "--load-model", str(model_path), "--n-iterations", "2",
-            "--exclude-ancestor-top-k", "2", "--identifiability-report", str(report_path)]
+            "--exclude-ancestor-top-k", "1", "--ancestor-max-retries", "100",
+            "--identifiability-report", str(report_path)]
     assert main(args) == 0
     expected, report = model.sample(len(model.train_X_), n_iterations=2, return_identifiability=True,
-                                    exclude_ancestor_top_k=2)
-    actual = mimic_data(model.train_X_, load_model=model_path, n_iterations=2, exclude_ancestor_top_k=2)
+                                    exclude_ancestor_top_k=1, ancestor_max_retries=100)
+    actual = mimic_data(model.train_X_, load_model=model_path, n_iterations=2,
+                        exclude_ancestor_top_k=1, ancestor_max_retries=100)
     pd.testing.assert_frame_equal(actual, expected)
     pd.testing.assert_frame_equal(pd.read_csv(output), expected.reset_index(drop=True), check_dtype=False)
     pd.testing.assert_frame_equal(pd.read_csv(report_path), report, check_dtype=False)
