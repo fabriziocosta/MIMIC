@@ -5,6 +5,13 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-11
+
+### Added
+
+- Optionally reject final synthetic records whose original anchor ranks
+  among their K nearest training records, with counts and no automatic refill.
+
 ## [0.2.4] - 2026-12-11
 
 ### Added

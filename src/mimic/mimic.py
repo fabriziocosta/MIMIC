@@ -774,6 +774,7 @@ class MIMIC(BaseEstimator, TransformerMixin):
         n_iterations: int = 1,
         include_original: bool = False,
         return_identifiability: bool = False,
+        exclude_ancestor_top_k: int | None = None,
     ):
         """Generate a final batch of synthetic rows with the fitted model.
 
@@ -786,7 +787,13 @@ class MIMIC(BaseEstimator, TransformerMixin):
         are requested, return ``(samples, trace, report)`` and include each
         row's rank in the trace. Ranks compare the final decoded rows from
         each pass to all original training rows in the fitted embedding space.
-        Neither this diagnostic nor iteration is a privacy guarantee.
+        ``exclude_ancestor_top_k=K`` rejects final decoded rows whose
+        original anchor is among their K nearest training rows (including
+        ties). The filter is off when None, applies only after the last
+        iteration, and does not refill rejected rows. The optional report
+        summarizes retained rows and includes the candidate and rejection
+        counts; the optional trace retains rejected attempts.
+        This filter is not a privacy guarantee.
         """
         check_is_fitted(self, "train_embeddings_")
         if isinstance(n_iterations, (bool, np.bool_)):
@@ -802,10 +809,20 @@ class MIMIC(BaseEstimator, TransformerMixin):
 
         if not isinstance(return_identifiability, (bool, np.bool_)):
             raise ValueError("return_identifiability must be a bool")
-        if n_iterations == 1 and not (return_trace or return_identifiability):
+        if exclude_ancestor_top_k is not None:
+            if isinstance(exclude_ancestor_top_k, (bool, np.bool_)):
+                raise ValueError("exclude_ancestor_top_k must be None or a positive integer")
+            try:
+                exclude_ancestor_top_k = operator.index(exclude_ancestor_top_k)
+            except TypeError as exc:
+                raise ValueError("exclude_ancestor_top_k must be None or a positive integer") from exc
+            if exclude_ancestor_top_k < 1:
+                raise ValueError("exclude_ancestor_top_k must be None or a positive integer")
+        filter_enabled = exclude_ancestor_top_k is not None
+        track_lineage = return_trace or return_identifiability or filter_enabled
+        if n_iterations == 1 and not track_lineage:
             return self._sample_once(n_samples, condition, False, privacy_filter)
 
-        track_lineage = return_trace or return_identifiability
         sampler = copy(self)
         sampler._sampling_privacy_reference = self
         original_count = len(self.train_X_)
@@ -853,32 +870,50 @@ class MIMIC(BaseEstimator, TransformerMixin):
                 positions = trace.loc[generated, "anchor_position"].to_numpy(dtype=int)
                 ancestors = np.empty(len(previous), dtype=np.intp)
                 ancestors[indices] = lineage[positions]
-                if return_identifiability:
+                filter_now = filter_enabled and iteration == n_iterations
+                need_ranks = return_identifiability or filter_now
+                if need_ranks:
                     embeddings = sampler.transform(previous)
                     ranks = ancestor_ranks(embeddings, self.train_embeddings_, ancestors)
-                    report_rows.append({
+                if filter_now:
+                    keep = ranks > exclude_ancestor_top_k
+                if return_identifiability:
+                    retained_ranks = ranks[keep] if filter_now else ranks
+                    row = {
                         "generation_iteration": iteration,
-                        "n_samples": len(previous),
-                        "mean_ancestor_rank": float(ranks.mean()),
-                        "ancestor_nearest_pct": float(100 * (ranks == 1).mean()),
-                    })
+                        "n_samples": len(retained_ranks),
+                        "mean_ancestor_rank": float(retained_ranks.mean()) if len(retained_ranks) else np.nan,
+                        "ancestor_nearest_pct": float(100 * (retained_ranks == 1).mean()) if len(retained_ranks) else np.nan,
+                    }
+                    if filter_enabled:
+                        row.update(n_candidates=len(ranks), n_rejected=len(ranks) - len(retained_ranks))
+                    report_rows.append(row)
                 if return_trace:
                     trace["ancestor_position"] = pd.Series(pd.NA, index=trace.index, dtype="Int64")
                     trace["ancestor_index"] = pd.Series(None, index=trace.index, dtype=object)
                     trace.loc[generated, "ancestor_position"] = ancestors[indices]
                     trace.loc[generated, "ancestor_index"] = self.train_index_.take(ancestors[indices]).to_numpy()
-                    if return_identifiability:
+                    if need_ranks:
                         trace["ancestor_rank"] = pd.Series(pd.NA, index=trace.index, dtype="Int64")
                         trace.loc[generated, "ancestor_rank"] = ranks[indices]
+                    if filter_enabled:
+                        trace["ancestor_filter_accepted"] = pd.Series(pd.NA, index=trace.index, dtype="boolean")
+                        if filter_now:
+                            draw_ids = trace["sample_index"]
+                            linked = draw_ids.notna()
+                            trace.loc[linked, "ancestor_filter_accepted"] = keep[draw_ids[linked].to_numpy(dtype=int)]
                     if n_iterations > 1:
                         trace = trace.assign(generation_iteration=iteration, source_pool_size=len(sampler.train_X_))
                     traces.append(trace)
+                if filter_now:
+                    previous = previous.iloc[keep].copy()
 
         output = [previous]
         if return_trace:
             output.append(pd.concat(traces, ignore_index=True) if traces else pd.DataFrame())
         if return_identifiability:
-            output.append(pd.DataFrame(report_rows, columns=REPORT_COLUMNS))
+            columns = (*REPORT_COLUMNS, "n_candidates", "n_rejected") if filter_enabled else REPORT_COLUMNS
+            output.append(pd.DataFrame(report_rows, columns=columns))
         return tuple(output) if len(output) > 1 else previous
 
     def _sample_once(self, n_samples, condition, return_trace, privacy_filter):
@@ -2388,6 +2423,7 @@ def mimic_data(
     n_iterations: int = 1,
     include_original: bool = False,
     return_identifiability: bool = False,
+    exclude_ancestor_top_k: int | None = None,
     **mimic_kwargs,
 ) -> pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]:
     """Fit a default MIMIC model and return synthetic rows for ``df``.
@@ -2398,9 +2434,8 @@ def mimic_data(
     defaults such as ``random_state`` or ``columns``. Pass ``save_model`` to
     persist a freshly fitted model, or ``load_model`` to sample from a fitted
     local artifact without retraining. Use ``refit=True`` to fit a fresh model
-    even when ``load_model`` is supplied. ``n_iterations`` and
-    ``include_original`` and ``return_identifiability`` are forwarded to
-    :meth:`MIMIC.sample`.
+    even when ``load_model`` is supplied. Iteration, reporting, and
+    ``exclude_ancestor_top_k`` options are forwarded to :meth:`MIMIC.sample`.
     """
 
     if load_model is not None and not refit:
@@ -2416,6 +2451,7 @@ def mimic_data(
         n_iterations=n_iterations,
         include_original=include_original,
         return_identifiability=return_identifiability,
+        exclude_ancestor_top_k=exclude_ancestor_top_k,
     )
 
 

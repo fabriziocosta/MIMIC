@@ -128,6 +128,28 @@ identifiers or data. This report measures only anchor recovery under one
 distance metric, not anonymity or recovery of all source rows. It is separate
 from the optional nearest-neighbor generation filter.
 
+### Reject generated rows with nearby anchors
+
+```python
+samples, report = model.sample(
+    100, n_iterations=4, exclude_ancestor_top_k=3, return_identifiability=True
+)
+```
+
+`exclude_ancestor_top_k=None` is the default (off). With `3`, a candidate
+is discarded if its tracked original anchor ranks first, second, or third
+among all originals, counting ties at the cutoff as rejected. The check is
+on decoded rows after the final pass only, using their re-encoded distances.
+Batches are not refilled: the example may return fewer than 100 rows,
+including zero. The report shows candidate and rejection counts and
+summarizes the retained rows. A trace keeps all attempts and marks which
+final rows passed. This is separate from `privacy_filter` and neither
+filter alone guarantees privacy.
+
+```bash
+mimic-data input.csv --n-iterations 4 --exclude-ancestor-top-k 3 --identifiability-report ranks.csv
+```
+
 ## 3. Choose column roles
 
 Every input column must be assigned to exactly one role:

@@ -48,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
             n_iterations=args.n_iterations,
             include_original=args.include_original,
             return_identifiability=report_path is not None,
+            exclude_ancestor_top_k=args.exclude_ancestor_top_k,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
@@ -60,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(f"Wrote {len(synthetic)} rows to {output_path}")
+    if args.exclude_ancestor_top_k is not None:
+        print(f"Ancestor filter rejected {len(df) - len(synthetic)} of {len(df)} candidates; no refill.")
     if report_path is not None:
         print(f"Wrote ancestor-rank report to {report_path}")
     return 0
@@ -70,7 +73,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="mimic-data",
         description=(
             "Fit MIMIC on a tabular data file and write a synthetic dataset with "
-            "the same number of rows. CSV, Parquet, and Excel files are supported."
+            "the same number of rows before optional filtering. CSV, Parquet, and Excel are supported."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -137,6 +140,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--identifiability-report",
         metavar="REPORT.csv",
         help="Write mean ancestor rank and nearest-ancestor percentage per iteration.",
+    )
+    parser.add_argument(
+        "--exclude-ancestor-top-k",
+        type=int,
+        metavar="K",
+        help="Discard final rows whose anchor is among the K nearest original rows. Default: off.",
     )
     return parser
 

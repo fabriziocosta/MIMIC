@@ -159,3 +159,60 @@ def test_report_only_cli_and_empty_result(model, tmp_path):
     empty, empty_report = model.sample(0, return_identifiability=True, n_iterations=3)
     assert empty.empty and empty_report.empty
     assert list(empty_report) == list(report)
+
+
+@pytest.mark.parametrize("n_iterations", [1, 3])
+@pytest.mark.parametrize("include_original", [False, True])
+def test_ancestor_exclusion_is_inclusive_and_final_only(model, n_iterations, include_original):
+    opts = dict(n_iterations=n_iterations, include_original=include_original,
+                return_trace=True, return_identifiability=True)
+    original, original_trace, original_report = model.sample(24, **opts)
+    original_final = (
+        original_trace[original_trace.generation_iteration.eq(n_iterations)]
+        if n_iterations > 1 else original_trace
+    )
+    for k in (1, 2, 3, len(model.train_X_)):
+        got, trace, report = model.sample(24, **opts, exclude_ancestor_top_k=k)
+        final = trace[trace.generation_iteration.eq(n_iterations)] if n_iterations > 1 else trace
+        keep = original_final.ancestor_rank.to_numpy(dtype=int) > k
+        np.testing.assert_array_equal(final.ancestor_filter_accepted, keep)
+        np.testing.assert_array_equal(final.ancestor_rank, original_final.ancestor_rank)
+        pd.testing.assert_frame_equal(got, original.iloc[keep])
+        bare = model.sample(24, n_iterations=n_iterations, include_original=include_original,
+                            exclude_ancestor_top_k=k)
+        pd.testing.assert_frame_equal(got, bare)
+        assert report.iloc[-1].n_candidates == 24
+        assert report.iloc[-1].n_rejected == 24 - len(got)
+        assert report.iloc[-1].n_samples == len(got)
+        assert report.iloc[-1].ancestor_nearest_pct == 0 if len(got) else pd.isna(
+            report.iloc[-1].ancestor_nearest_pct
+        )
+        if n_iterations > 1:
+            assert trace[trace.generation_iteration.lt(n_iterations)].ancestor_filter_accepted.isna().all()
+            pd.testing.assert_frame_equal(report.iloc[:-1][original_report.columns], original_report.iloc[:-1])
+
+
+def test_ancestor_exclusion_accepts_none_rejects_invalid_k(model):
+    pd.testing.assert_frame_equal(model.sample(5), model.sample(5, exclude_ancestor_top_k=None))
+    for bad in [True, np.bool_(False), 0, -1, 1.0, "2"]:
+        with pytest.raises(ValueError, match="exclude_ancestor_top_k"):
+            model.sample(3, exclude_ancestor_top_k=bad)
+    empty, report = model.sample(0, return_identifiability=True, exclude_ancestor_top_k=1)
+    assert empty.empty and report.empty and "n_rejected" in report
+
+
+def test_ancestor_filter_cli_and_wrapper(model, tmp_path):
+    source, output, report_path, model_path = [
+        tmp_path / name for name in ("input.csv", "output.csv", "ranks.csv", "model.joblib")
+    ]
+    model.train_X_.to_csv(source, index=False)
+    model.save(model_path)
+    args = [str(source), "-o", str(output), "--load-model", str(model_path), "--n-iterations", "2",
+            "--exclude-ancestor-top-k", "2", "--identifiability-report", str(report_path)]
+    assert main(args) == 0
+    expected, report = model.sample(len(model.train_X_), n_iterations=2, return_identifiability=True,
+                                    exclude_ancestor_top_k=2)
+    actual = mimic_data(model.train_X_, load_model=model_path, n_iterations=2, exclude_ancestor_top_k=2)
+    pd.testing.assert_frame_equal(actual, expected)
+    pd.testing.assert_frame_equal(pd.read_csv(output), expected.reset_index(drop=True), check_dtype=False)
+    pd.testing.assert_frame_equal(pd.read_csv(report_path), report, check_dtype=False)
