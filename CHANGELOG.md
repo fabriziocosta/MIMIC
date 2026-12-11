@@ -5,6 +5,13 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-11
+
+### Added
+
+- Compare synthetic-only and real-only training at matched sizes in the Adult
+  benchmark, with a separate replacement-gap plot and CSV columns.
+
 ## [0.2.3] - 2026-12-11
 
 ### Added
