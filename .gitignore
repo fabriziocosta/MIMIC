@@ -21,3 +21,6 @@ notebooks/.ipynb_checkpoints/
 manuscript/
 data/
 *.log
+
+# Adult benchmark outputs (notebooks/06)
+adult_tradeoff_results/

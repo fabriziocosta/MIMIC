@@ -1,5 +1,4 @@
-
-  <a href="https://mimic-tabular.readthedocs.io/en/latest/"><img src="https://img.shields.io/readthedocs/mimic-tabular/latest" alt="Read the Docs"></a>
+<a href="https://mimic-tabular.readthedocs.io/en/latest/"><img src="https://img.shields.io/readthedocs/mimic-tabular/latest" alt="Read the Docs"></a>
   <a href="https://doi.org/10.5281/zenodo.24445490"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.24445491.svg" alt="DOI"></a>
 
 <br>
@@ -385,6 +384,8 @@ pytest
 
 The notebooks provide examples for basic usage, classification and regression,
 generation, oversampling, traceability, and alternative encoder/decoder choices.
+
+The [Adult utility versus ancestor recovery notebook](notebooks/06_adult_utility_identifiability.ipynb) compares equally sized real and synthetic augmentation on a fixed official test split, with smoke and full profiles.
 
 ## Versioning
 

@@ -5,6 +5,13 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-11
+
+### Added
+
+- Add an Adult notebook comparing extra real and synthetic training data, with
+  smoke and full profiles and plots of utility versus ancestor recovery.
+
 ## [0.2.2] - 2026-12-11
 
 ### Added
