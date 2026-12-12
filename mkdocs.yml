@@ -14,6 +14,7 @@ nav:
   - Development: DEVELOPMENT.md
   - Implementation: IMPLEMENTATION.md
   - Mathematical mode reference: MODES.md
+  - Energy-score joint decoding: ENERGY_SCORE_JOINT.md
   - Research white paper: WHITEPAPER.md
   - MIMIC for Images: IMAGE_WORKFLOWS.md
   - Versioning: VERSIONING.md

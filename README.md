@@ -31,7 +31,7 @@ feature from the rest of the row.
   [energy-score joint mode](docs/ENERGY_SCORE_JOINT.md).
 - **Need the preset equations?** See the
   [mathematical mode reference](docs/MODES.md) for identity, direct, factorised,
-  and joint decoding.
+  joint, and energy-score joint decoding.
 - **Working with images?** See [MIMIC for Images](docs/IMAGE_WORKFLOWS.md) and
   the [`image_workflows/` notebooks](image_workflows/notebooks/).
 
@@ -263,6 +263,16 @@ Uses the neural encoder preset with deterministic joint decoding. A shared
 neural row decoder predicts all modelled columns from concatenated conditional
 evidence. This mode must be requested explicitly and currently requires the
 neural conditional sampler.
+
+### `mode="energy_joint"` / `mode=4`
+
+Uses the same target-excluded MIMIC representation and conditional-evidence
+blocks as `joint`, but decodes each synthetic embedding with one shared
+stochastic row generator. The generator is trained with a multivariate energy
+score using two row draws, with straight-through Gumbel-softmax links for
+categorical columns. Shared row-level noise lets dependence between generated
+columns be learned directly. Conditioned columns are restored exactly after the
+joint draw. See [Energy-score joint decoding](docs/ENERGY_SCORE_JOINT.md).
 
 `capacity` is a number from `0` to `1` that scales preset hyperparameters:
 embedding dimension, hidden dimension, layer count, epochs, patience, batch

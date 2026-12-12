@@ -2055,3 +2055,51 @@ def test_resnet_encoder_smoke():
     )
     Z = enc.fit(sparse.csr_matrix(X), y).transform(sparse.csr_matrix(X))
     assert Z.shape == (24, 4)
+
+
+def test_energy_joint_mode_samples_correlated_rows_and_preserves_conditions():
+    df = make_frame(n=36)
+    model = MIMIC(
+        columns={
+            "ignore": ["id"],
+            "regression": ["age", "income"],
+            "classification": ["segment", "outcome"],
+        },
+        encoder=RandomForestPathEncoder(n_estimators=4, embedding_dim=3, random_state=29),
+        decoder=NeuralConditionalSampler(
+            n_components=2,
+            hidden_dim=12,
+            n_layers=1,
+            max_epochs=4,
+            patience=2,
+            batch_size=18,
+            energy_noise_dim=5,
+            random_state=29,
+            device="cpu",
+        ),
+        generation_decode_mode="energy_joint",
+        policy=GenerationPolicy(method="displacement", n_neighbors=3),
+        bootstrap=False,
+        random_state=29,
+        show_progress=False,
+    ).fit(df)
+
+    first, trace = model.sample(4, condition={"segment": "older"}, return_trace=True)
+    second = model.sample(4, condition={"segment": "older"})
+
+    assert model.generation_decode_mode_ == "energy_joint"
+    assert first.shape == (4, 4)
+    assert first["segment"].eq("older").all()
+    pd.testing.assert_frame_equal(first, second)
+    decoder_trace = trace[trace["trace_type"] == "decoder"]
+    assert len(decoder_trace) == 4
+    assert decoder_trace["method"].eq("energy_joint").all()
+    assert decoder_trace["noise_seed"].notna().all()
+    assert set(first["outcome"]).issubset(set(df["outcome"]))
+    assert np.isfinite(first[["age", "income"]].to_numpy(dtype=float)).all()
+
+
+def test_energy_joint_is_fifth_numeric_mode():
+    assert MIMIC._normalize_mode(4) == "energy_joint"
+    assert MIMIC._normalize_mode("energy-joint") == "energy_joint"
+    assert MIMIC._mode_to_level("energy_joint") == 4

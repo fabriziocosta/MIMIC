@@ -1,12 +1,11 @@
 # Mathematical specification of the MIMIC presets
 
-This page defines the four built-in `MIMIC(mode=...)` presets: `identity`,
-`direct`, `factorised`, and `joint`. It describes the default preset
-components.
-
-A proposed fifth preset, `energy_joint`, adds stochastic joint decoding trained
-with an energy-score objective. It is **not implemented yet**; its design and
-acceptance criteria are specified in [Energy-score joint decoding](ENERGY_SCORE_JOINT.md). Explicit `encoder`, `decoder`, `generation_decode_mode`, and
+This page defines the five built-in `MIMIC(mode=...)` presets: `identity`,
+`direct`, `factorised`, `joint`, and `energy_joint`. It describes the
+default preset components. The fifth mode adds stochastic joint decoding trained
+with an energy-score objective; see
+[Energy-score joint decoding](ENERGY_SCORE_JOINT.md) for its training and
+sampling details. Explicit `encoder`, `decoder`, `generation_decode_mode`, and
 other constructor arguments can override parts of a preset; see the
 [implementation guide](IMPLEMENTATION.md#22-constructor).
 
@@ -150,6 +149,33 @@ representation**. The implementation does not fit a joint density
 a density. The target heads share a learned trunk, while the training loss is
 the average of separate per-target losses.
 
+## Energy-score joint preset
+
+Energy-score joint mode reuses the conditional-evidence construction from
+`joint` but replaces its deterministic row decoder with a stochastic generator.
+For each generated embedding (H^*), the evidence vector (e^*) is concatenated
+with one shared row-level noise vector (epsilon). A shared neural trunk and
+target-specific heads produce a complete row draw.
+
+Training uses two independent noise draws for every observed complete row. The
+loss is the sample energy score
+
+```text
+mean_i [ d(x_i, X_hat_i) - 0.5 d(X_hat_i, X_hat'_i) ].
+```
+
+Numerical targets are standardized; categorical targets use one-hot blocks
+scaled by the square root of their class count so the score is not dominated
+only by cardinality. Categorical training draws use straight-through
+Gumbel-softmax, which keeps a discrete forward sample while allowing gradients
+through the logits. At generation time categorical classes are sampled from
+the learned probabilities using the same per-row RNG stream that produced the
+shared noise.
+
+The result is one stochastic multivariate draw per synthetic embedding. Unlike
+`factorised`, it is trained with a joint distributional objective; unlike
+`joint`, it does not collapse generation to a deterministic point prediction.
+
 ## What is common, and what changes
 
 | Preset | Representation used for generation | Decode rule | Stochastic output sampling |
@@ -158,6 +184,7 @@ the average of separate per-target losses.
 | `direct` | Concatenated target-excluded neural blocks <img src="assets/modes/equation-56.svg" alt="H" style="vertical-align: middle;"> | <img src="assets/modes/equation-57.svg" alt="D_j(h_j)" style="vertical-align: middle;">, one head per target | No |
 | `factorised` | Same neural blocks <img src="assets/modes/equation-58.svg" alt="H" style="vertical-align: middle;"> | Initial direct decode, then <img src="assets/modes/equation-27.svg" alt="q_j(x_j\mid H_{-j})" style="vertical-align: middle;"> for three passes | Yes |
 | `joint` | Same neural blocks <img src="assets/modes/equation-59.svg" alt="H" style="vertical-align: middle;"> | Shared decoder <img src="assets/modes/equation-60.svg" alt="G([c_j(H_{-j})]_j)" style="vertical-align: middle;"> | No |
+| `energy_joint` | Same neural blocks (H) | Shared stochastic generator from conditional evidence + row noise | Yes |
 
 The latent generation policy (for example, interpolation or displacement) is a
 separate choice from the decoding preset. For the default displacement policy,

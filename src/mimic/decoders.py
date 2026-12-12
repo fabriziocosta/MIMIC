@@ -465,6 +465,31 @@ if nn is not None:
             return {column: head(z) for column, head in self.heads.items()}
 
 
+    class _NeuralEnergyJointDecoderNet(nn.Module):
+        def __init__(self, input_dim: int, noise_dim: int, hidden_dim: int, n_layers: int, dropout: float, target_specs):
+            super().__init__()
+            layers = []
+            width = input_dim + noise_dim
+            for _ in range(max(1, n_layers)):
+                layers.extend(
+                    [
+                        nn.Linear(width, hidden_dim),
+                        nn.ReLU(),
+                        nn.Dropout(dropout),
+                    ]
+                )
+                width = hidden_dim
+            self.trunk = nn.Sequential(*layers)
+            self.heads = nn.ModuleDict()
+            for spec in target_specs:
+                out_dim = 1 if spec["task"] == "regression" else int(spec["n_classes"])
+                self.heads[spec["column"]] = nn.Linear(width, out_dim)
+
+        def forward(self, x, noise):
+            z = self.trunk(torch.cat([x, noise], dim=1))
+            return {column: head(z) for column, head in self.heads.items()}
+
+
 def mdn_negative_log_likelihood(logits, mu, raw_sigma, y, min_sigma: float = 1e-3, max_sigma: float = 5.0):
     """Return mean negative log likelihood under a Gaussian mixture density head."""
 
@@ -503,6 +528,7 @@ class NeuralConditionalSampler(MixedFeatureDecoder):
         component_temperature: float = 1.0,
         noise_scale: float = 1.0,
         gradient_clip: float = 5.0,
+        energy_noise_dim: int = 16,
         random_state: int | None = None,
         device: str = "auto",
     ):
@@ -521,6 +547,7 @@ class NeuralConditionalSampler(MixedFeatureDecoder):
         self.component_temperature = component_temperature
         self.noise_scale = noise_scale
         self.gradient_clip = gradient_clip
+        self.energy_noise_dim = energy_noise_dim
         self.random_state = random_state
         self.device = device
         super().__init__(regression_estimator=None, classification_estimator=None)
@@ -693,6 +720,195 @@ class NeuralConditionalSampler(MixedFeatureDecoder):
             else:
                 predictions[column] = np.argmax(out, axis=1).astype(int)
         return predictions
+
+    @preserve_torch_rng
+    def fit_energy_joint_decoder(self, evidence, targets, target_specs):
+        """Fit a shared stochastic row decoder with the multivariate energy score."""
+
+        self._require_torch()
+        X_arr = self._as_float32_array(evidence)
+        if X_arr.shape[0] < 2:
+            raise ValueError("Energy-joint decoder requires at least two training rows")
+        if not isinstance(self.energy_noise_dim, (int, np.integer)) or int(self.energy_noise_dim) <= 0:
+            raise ValueError("energy_noise_dim must be a positive integer")
+        self.energy_joint_target_specs_ = [dict(spec) for spec in target_specs]
+        target_tensors = {}
+        for spec in self.energy_joint_target_specs_:
+            column = spec["column"]
+            if spec["task"] == "regression":
+                target_tensors[column] = torch.as_tensor(
+                    np.asarray(targets[column], dtype=np.float32).reshape(-1), dtype=torch.float32
+                )
+            elif spec["task"] == "classification":
+                target_tensors[column] = torch.as_tensor(
+                    np.asarray(targets[column], dtype=np.int64).reshape(-1), dtype=torch.long
+                )
+            else:
+                raise ValueError("task must be 'regression' or 'classification'")
+
+        if self.random_state is not None:
+            torch.manual_seed(int(self.random_state))
+        rng = np.random.default_rng(self.random_state)
+        indices = np.arange(len(X_arr))
+        rng.shuffle(indices)
+        n_val = int(round(len(indices) * self.validation_fraction))
+        if n_val > 0 and len(indices) - n_val >= 2:
+            val_idx = indices[:n_val]
+            train_idx = indices[n_val:]
+        else:
+            val_idx = np.array([], dtype=int)
+            train_idx = indices
+
+        device = self._resolve_device()
+        net = _NeuralEnergyJointDecoderNet(
+            input_dim=X_arr.shape[1],
+            noise_dim=int(self.energy_noise_dim),
+            hidden_dim=self.hidden_dim,
+            n_layers=self.n_layers,
+            dropout=self.dropout,
+            target_specs=self.energy_joint_target_specs_,
+        ).to(device)
+        optimizer = torch.optim.Adam(net.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay)
+
+        best_loss = float("inf")
+        best_state = None
+        stale_epochs = 0
+        for _epoch in range(self.max_epochs):
+            net.train()
+            shuffled = np.array(train_idx, copy=True)
+            rng.shuffle(shuffled)
+            batch_size = min(self.batch_size, len(shuffled))
+            for start in range(0, len(shuffled), batch_size):
+                batch_idx = shuffled[start : start + batch_size]
+                xb = torch.as_tensor(X_arr[batch_idx], dtype=torch.float32, device=device)
+                yb = {column: tensor[batch_idx].to(device) for column, tensor in target_tensors.items()}
+                optimizer.zero_grad()
+                loss = self._energy_joint_loss(net, xb, yb, self.energy_joint_target_specs_)
+                loss.backward()
+                if self.gradient_clip is not None and self.gradient_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), self.gradient_clip)
+                optimizer.step()
+
+            eval_idx = val_idx if len(val_idx) else train_idx
+            loss_value = self._eval_energy_joint_loss(
+                net, X_arr[eval_idx], target_tensors, eval_idx, device
+            )
+            if loss_value < best_loss - 1e-8:
+                best_loss = loss_value
+                best_state = {key: value.detach().cpu().clone() for key, value in net.state_dict().items()}
+                stale_epochs = 0
+            else:
+                stale_epochs += 1
+                if stale_epochs >= self.patience:
+                    break
+
+        if best_state is not None:
+            net.load_state_dict(best_state)
+        net.eval()
+        self.energy_joint_decoder_ = {
+            "network": net,
+            "device": device,
+            "target_specs": self.energy_joint_target_specs_,
+            "noise_dim": int(self.energy_noise_dim),
+            "best_energy_score": float(best_loss),
+        }
+        return self
+
+    def can_sample_energy_joint(self) -> bool:
+        return hasattr(self, "energy_joint_decoder_")
+
+    def sample_energy_joint(self, evidence, rng, return_trace: bool = False):
+        """Draw complete correlated rows from the fitted energy-joint decoder."""
+
+        check_is_fitted(self, "energy_joint_decoder_")
+        X_arr = self._as_float32_array(evidence)
+        decoder = self.energy_joint_decoder_
+        net = decoder["network"]
+        device = decoder["device"]
+        seeds = rng.integers(0, np.iinfo(np.uint32).max, size=len(X_arr), dtype=np.uint32)
+        noises = np.empty((len(X_arr), decoder["noise_dim"]), dtype=np.float32)
+        row_rngs = []
+        for i, seed in enumerate(seeds):
+            row_rng = np.random.default_rng(int(seed))
+            row_rngs.append(row_rng)
+            noises[i] = row_rng.normal(size=decoder["noise_dim"]).astype(np.float32)
+        net.eval()
+        with torch.no_grad():
+            xb = torch.as_tensor(X_arr, dtype=torch.float32, device=device)
+            noise = torch.as_tensor(noises, dtype=torch.float32, device=device)
+            raw = net(xb, noise)
+        predictions = {}
+        for spec in decoder["target_specs"]:
+            column = spec["column"]
+            out = raw[column].detach().cpu().numpy()
+            if spec["task"] == "regression":
+                predictions[column] = out.reshape(-1)
+            else:
+                probabilities = self._softmax_np(out)
+                predictions[column] = np.asarray(
+                    [
+                        int(row_rngs[i].choice(np.arange(probabilities.shape[1]), p=probabilities[i]))
+                        for i in range(len(probabilities))
+                    ],
+                    dtype=int,
+                )
+        traces = [
+            {
+                "sample_index": i,
+                "noise_seed": int(seed),
+                "energy_score_at_fit": float(decoder["best_energy_score"]),
+            }
+            for i, seed in enumerate(seeds)
+        ]
+        return (predictions, traces) if return_trace else predictions
+
+    def _energy_joint_loss(self, net, xb, targets, target_specs):
+        batch = xb.shape[0]
+        noise1 = torch.randn((batch, int(self.energy_noise_dim)), device=xb.device)
+        noise2 = torch.randn((batch, int(self.energy_noise_dim)), device=xb.device)
+        generated1 = self._energy_vector_from_outputs(net(xb, noise1), target_specs, stochastic=True)
+        generated2 = self._energy_vector_from_outputs(net(xb, noise2), target_specs, stochastic=True)
+        observed = self._energy_vector_from_targets(targets, target_specs)
+        fidelity = torch.linalg.vector_norm(observed - generated1, dim=1).mean()
+        spread = torch.linalg.vector_norm(generated1 - generated2, dim=1).mean()
+        return fidelity - 0.5 * spread
+
+    @staticmethod
+    def _energy_vector_from_targets(targets, target_specs):
+        blocks = []
+        for spec in target_specs:
+            column = spec["column"]
+            if spec["task"] == "regression":
+                blocks.append(targets[column].float().reshape(-1, 1))
+            else:
+                n_classes = int(spec["n_classes"])
+                one_hot = F.one_hot(targets[column].long(), num_classes=n_classes).float()
+                blocks.append(one_hot / np.sqrt(float(n_classes)))
+        return torch.cat(blocks, dim=1)
+
+    @staticmethod
+    def _energy_vector_from_outputs(raw_outputs, target_specs, stochastic: bool):
+        blocks = []
+        for spec in target_specs:
+            column = spec["column"]
+            if spec["task"] == "regression":
+                blocks.append(raw_outputs[column].reshape(-1, 1))
+            else:
+                n_classes = int(spec["n_classes"])
+                if stochastic:
+                    values = F.gumbel_softmax(raw_outputs[column], tau=1.0, hard=True, dim=1)
+                else:
+                    values = torch.softmax(raw_outputs[column], dim=1)
+                blocks.append(values / np.sqrt(float(n_classes)))
+        return torch.cat(blocks, dim=1)
+
+    def _eval_energy_joint_loss(self, net, X, target_tensors, indices, device) -> float:
+        net.eval()
+        with torch.no_grad():
+            xb = torch.as_tensor(X, dtype=torch.float32, device=device)
+            yb = {column: tensor[indices].to(device) for column, tensor in target_tensors.items()}
+            loss = self._energy_joint_loss(net, xb, yb, self.energy_joint_target_specs_)
+        return float(loss.detach().cpu().item())
 
     @preserve_torch_rng
     def _fit_neural_model(self, task: str, X, y):

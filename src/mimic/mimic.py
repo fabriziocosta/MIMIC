@@ -379,6 +379,9 @@ class MIMIC(BaseEstimator, TransformerMixin):
         if self.generation_decode_mode_config_ == "joint":
             fit_progress.set_postfix(stage="joint decoder")
             self._fit_joint_decoder()
+        elif self.generation_decode_mode_config_ == "energy_joint":
+            fit_progress.set_postfix(stage="energy-joint decoder")
+            self._fit_energy_joint_decoder()
         fit_progress.update(1)
         self.generation_decode_mode_ = self._resolve_generation_decode_mode()
         self.policy_ = self._new_policy()
@@ -803,6 +806,11 @@ class MIMIC(BaseEstimator, TransformerMixin):
         H_new = np.vstack(synth_embeddings)
         if self.generation_decode_mode_ == "joint":
             X_new = self._decode_joint_embeddings(H_new)
+        elif self.generation_decode_mode_ == "energy_joint":
+            X_new, decoder_traces = self._decode_energy_joint_embeddings(
+                H_new, rng, return_trace=return_trace
+            )
+            traces.extend(decoder_traces)
         else:
             X_new = self._decode_embeddings(H_new)
         if condition is not None:
@@ -819,7 +827,11 @@ class MIMIC(BaseEstimator, TransformerMixin):
                 return_trace=return_trace,
             )
             traces.extend(cell_traces)
-        if self.policy_.method == "displacement" and getattr(self.policy_, "categorical_displacement", False):
+        if (
+            self.generation_decode_mode_ != "energy_joint"
+            and self.policy_.method == "displacement"
+            and getattr(self.policy_, "categorical_displacement", False)
+        ):
             gate_rng = np.random.default_rng(np.random.SeedSequence(self.random_state).spawn(1)[0])
             traces = self._apply_categorical_displacement(
                 X_new, traces, condition=condition, rng=gate_rng
@@ -1484,6 +1496,46 @@ class MIMIC(BaseEstimator, TransformerMixin):
         self.joint_decoder_ = clone(prototype)
         self.joint_decoder_.fit_joint_decoder(evidence, targets, target_specs)
 
+    def _fit_energy_joint_decoder(self):
+        complete_mask = self.train_X_[self.model_columns_].notna().all(axis=1).to_numpy()
+        complete_pos = np.flatnonzero(complete_mask)
+        if len(complete_pos) < 2:
+            raise ValueError("generation_decode_mode='energy_joint' requires at least two complete modelled training rows")
+        prototype = self._energy_joint_decoder_prototype()
+        evidence = self._joint_evidence(self.train_embeddings_[complete_pos])
+        targets = {}
+        target_specs = []
+        for column, module in self.feature_modules_.items():
+            values = self.train_X_.iloc[complete_pos][column]
+            if module.task == "regression":
+                targets[column] = module.target_scaler.transform(
+                    values.astype(float).to_numpy().reshape(-1, 1)
+                ).ravel()
+                target_specs.append({"column": column, "task": "regression"})
+            else:
+                targets[column] = module.label_encoder.transform(values.astype(str))
+                target_specs.append(
+                    {"column": column, "task": "classification", "n_classes": len(module.classes_)}
+                )
+        self.energy_joint_decoder_ = clone(prototype)
+        self.energy_joint_decoder_.fit_energy_joint_decoder(evidence, targets, target_specs)
+
+    def _energy_joint_decoder_prototype(self):
+        prototype = None
+        for module in self.feature_modules_.values():
+            decoder = module.full_member.decoder
+            if prototype is None:
+                prototype = decoder
+            if not hasattr(decoder, "conditional_evidence_target"):
+                raise ValueError(
+                    "generation_decode_mode='energy_joint' requires NeuralConditionalSampler-style conditional evidence"
+                )
+        if prototype is None or not hasattr(prototype, "fit_energy_joint_decoder"):
+            raise ValueError(
+                "generation_decode_mode='energy_joint' requires a decoder that can fit an energy-score joint row decoder"
+            )
+        return prototype
+
     def _joint_decoder_prototype(self):
         prototype = None
         for module in self.feature_modules_.values():
@@ -1521,6 +1573,34 @@ class MIMIC(BaseEstimator, TransformerMixin):
             else:
                 data[column] = module.label_encoder.inverse_transform(np.asarray(pred, dtype=int))
         return pd.DataFrame(data)
+
+    def _decode_energy_joint_embeddings(self, H, rng, return_trace: bool = False):
+        check_is_fitted(self, "energy_joint_decoder_")
+        predictions, details = self.energy_joint_decoder_.sample_energy_joint(
+            self._joint_evidence(H), rng, return_trace=True
+        )
+        data = {}
+        for column, module in self.feature_modules_.items():
+            pred = predictions[column]
+            if module.task == "regression":
+                data[column] = self._inverse_regression_target(pred, module.target_scaler)
+            else:
+                data[column] = module.label_encoder.inverse_transform(np.asarray(pred, dtype=int))
+        traces = []
+        if return_trace:
+            for detail in details:
+                traces.append(
+                    {
+                        "trace_type": "decoder",
+                        "sample_index": detail["sample_index"],
+                        "method": "energy_joint",
+                        "decoder": self.energy_joint_decoder_.__class__.__name__,
+                        "resolved_generation_decode_mode": "energy_joint",
+                        "noise_seed": detail["noise_seed"],
+                        "energy_score_at_fit": detail["energy_score_at_fit"],
+                    }
+                )
+        return pd.DataFrame(data), traces
 
     def _has_stochastic_decoders(self):
         for column, module in self.feature_modules_.items():
@@ -1846,12 +1926,14 @@ class MIMIC(BaseEstimator, TransformerMixin):
             1: "direct",
             2: "factorised",
             3: "joint",
+            4: "energy_joint",
         }
         string_modes = {
             "0": "identity",
             "1": "direct",
             "2": "factorised",
             "3": "joint",
+            "4": "energy_joint",
             "identity": "identity",
             "direct": "direct",
             "deterministic": "direct",
@@ -1859,6 +1941,8 @@ class MIMIC(BaseEstimator, TransformerMixin):
             "factorized": "factorised",
             "probabilistic": "factorised",
             "joint": "joint",
+            "energyjoint": "energy_joint",
+            "energy": "energy_joint",
         }
         if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
             if int(value) in numeric_modes:
@@ -1868,7 +1952,10 @@ class MIMIC(BaseEstimator, TransformerMixin):
             key = key.replace("_", "")
             if key in string_modes:
                 return string_modes[key]
-        raise ValueError(f"{argument_name} must be one of 0, 1, 2, 3, 'identity', 'direct', 'factorised', or 'joint'")
+        raise ValueError(
+            f"{argument_name} must be one of 0, 1, 2, 3, 4, 'identity', 'direct', "
+            "'factorised', 'joint', or 'energy_joint'"
+        )
 
     @staticmethod
     def _mode_to_level(mode_name):
@@ -1879,6 +1966,7 @@ class MIMIC(BaseEstimator, TransformerMixin):
             "direct": 1,
             "factorised": 2,
             "joint": 3,
+            "energy_joint": 4,
         }[mode_name]
 
     @staticmethod
@@ -1961,14 +2049,25 @@ class MIMIC(BaseEstimator, TransformerMixin):
         return float(np.exp(np.log(low) + capacity * (np.log(high) - np.log(low))))
 
     def _resolve_generation_decode_mode(self):
-        valid_modes = {"auto", "direct", "factorised", "joint"}
+        valid_modes = {"auto", "direct", "factorised", "joint", "energy_joint"}
         mode = self.generation_decode_mode_config_
         if mode not in valid_modes:
-            raise ValueError("generation_decode_mode must be one of 'auto', 'direct', 'factorised', or 'joint'")
+            raise ValueError(
+                "generation_decode_mode must be one of 'auto', 'direct', 'factorised', 'joint', or 'energy_joint'"
+            )
         if mode == "joint":
             if not hasattr(self, "joint_decoder_") or not self.joint_decoder_.can_predict_joint():
                 raise ValueError("generation_decode_mode='joint' requires a fitted neural joint row decoder")
             return "joint"
+        if mode == "energy_joint":
+            if (
+                not hasattr(self, "energy_joint_decoder_")
+                or not self.energy_joint_decoder_.can_sample_energy_joint()
+            ):
+                raise ValueError(
+                    "generation_decode_mode='energy_joint' requires a fitted stochastic energy-score row decoder"
+                )
+            return "energy_joint"
         has_stochastic = self._has_stochastic_decoders()
         if mode == "factorised" and not has_stochastic:
             raise ValueError(
@@ -2192,6 +2291,8 @@ class MIMIC(BaseEstimator, TransformerMixin):
             return self._capacity_resnet_encoder(preset_params), self._capacity_neural_decoder(preset_params), "factorised"
         if mode_name == "joint":
             return self._capacity_resnet_encoder(preset_params), self._capacity_neural_decoder(preset_params), "joint"
+        if mode_name == "energy_joint":
+            return self._capacity_resnet_encoder(preset_params), self._capacity_neural_decoder(preset_params), "energy_joint"
         return (
             RandomForestPathEncoder(n_estimators=50, n_jobs=self.n_jobs),
             MixedFeatureDecoder.random_forest(

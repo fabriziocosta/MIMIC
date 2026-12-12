@@ -2,10 +2,9 @@
 
 ## Status
 
-This document specifies a **proposed fifth MIMIC mode**, `mode="energy_joint"`.
-It is a design target, not part of the current public API. The existing
-`identity`, `direct`, `factorised`, and `joint` presets remain the
-implemented modes until the components described here are added and tested.
+This document specifies the fifth built-in MIMIC mode, `mode="energy_joint"`.
+It is implemented in the neural preset alongside `identity`, `direct`,
+`factorised`, and `joint`.
 
 The purpose of `energy_joint` is to preserve MIMIC's feature-wise conditional
 representation and traceable latent-space generation while giving the final
@@ -50,7 +49,7 @@ The proposed mode keeps the first two MIMIC stages unchanged and replaces only
 the final decoding stage with a stochastic row generator trained by a proper
 multivariate scoring rule.
 
-## Proposed model
+## Model
 
 ### Conditional evidence
 
@@ -173,7 +172,7 @@ small because generator memory grows with batch size times (K).
 | `direct` | MIMIC conditional embedding | target-specific point heads | no | no |
 | `factorised` | MIMIC conditional embedding | feature-wise conditional sampling | yes | no |
 | `joint` | MIMIC conditional embedding | shared deterministic row decoder | no | no |
-| **`energy_joint` (proposed)** | MIMIC conditional embedding | shared stochastic row generator | **yes** | **yes** |
+| **`energy_joint`** | MIMIC conditional embedding | shared stochastic row generator | **yes** | **yes** |
 
 The fifth mode is not intended to replace `factorised`. Factorised decoding is
 simpler, supports independently replaceable conditional samplers, and can be
@@ -275,9 +274,9 @@ Comparisons against `factorised` and deterministic `joint` should use the
 same train/test splits and the same latent generation policy so that the decoder
 is the controlled variable.
 
-## Proposed API
+## API
 
-The public preset should eventually be:
+The public preset is:
 
 ```python
 model = MIMIC(
@@ -287,41 +286,32 @@ model = MIMIC(
 )
 ```
 
-The preset should select the normal neural MIMIC encoders and conditional
-evidence components plus a new stochastic joint decoder. Advanced constructor
-arguments may later expose:
+The preset selects the normal neural MIMIC encoders and
+`NeuralConditionalSampler`. Its joint generator uses the decoder's
+`hidden_dim`, `n_layers`, `dropout`, optimizer, batch-size, early-stopping,
+and device settings. The shared row-noise width is controlled by
+`NeuralConditionalSampler(energy_noise_dim=16)`.
 
-```python
-EnergyJointDecoder(
-    hidden_dim=...,
-    n_layers=...,
-    noise_dim=...,
-    score_samples=2,
-    auxiliary_noise=True,
-)
-```
+Categorical outputs use straight-through Gumbel-softmax while training the
+energy score and categorical probability sampling at generation time. Numerical
+targets use their existing MIMIC target standardization.
 
-Exact parameter names should be finalized with the implementation rather than
-added prematurely to `MIMIC.__init__`.
+## Implementation
 
-## Implementation sketch
+The current implementation reuses each feature's fitted neural conditional
+sampler to construct the same evidence vector used by deterministic `joint`.
+A cloned `NeuralConditionalSampler` then owns the stochastic row generator.
+Two shared-noise row draws are used for every energy-score update.
 
-A minimal implementation can be staged without changing the existing modes:
-
-1. add an `EnergyJointDecoder` that consumes the same evidence matrix used by
-   the current neural joint decoder;
-2. add mixed-output sample links and a normalized mixed-type score transform;
-3. train the decoder on complete rows with two generated samples per row;
-4. add `energy_joint` to the preset resolver and generation decode dispatch;
-5. preserve conditioned columns and add decoder-level trace metadata;
-6. add persistence and deterministic seeded sampling tests;
-7. benchmark held-out energy score and pairwise dependence against
-   `factorised` and `joint`;
-8. only then promote this document from proposed design to implemented mode.
+At sampling time each row receives a reproducible `noise_seed` in the decoder
+trace. The seed creates both its shared Gaussian noise vector and its categorical
+draw stream. The ordinary post-decode categorical A/B/C displacement rule is
+disabled for this mode because independent feature switches would destroy the
+correlation structure of the joint draw.
 
 ## Acceptance criteria
 
-The mode should not be considered implemented until tests demonstrate that:
+Tests cover that:
 
 - the same seed reproduces the same generated rows;
 - different seeds can produce different rows at fixed (H^*);
