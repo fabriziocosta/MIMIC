@@ -569,6 +569,7 @@ GenerationPolicy(
     class_conditioned=False,
     cluster_conditioned=False,
     categorical_displacement=True,
+    ambient_displacement=False,
 )
 ```
 
@@ -585,6 +586,12 @@ $$
 $$
 H_{\mathrm{new}} = H(A) + \lambda(H(C) - H(B))
 $$
+
+Set `ambient_displacement=True` with `method="displacement"` to keep the
+embedding-space neighbor selection but apply the A/B/C displacement to the
+observed regression values directly. The generated categorical values use the
+discrete rule below. This bypasses row decoding for generated samples; the
+embedding-space candidate is still used by the nearest-neighbor privacy filter.
 
 For mixed-type generation, `categorical_displacement=True` applies a separate
 discrete rule to each categorical column after decoding. This is enabled by

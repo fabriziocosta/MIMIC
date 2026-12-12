@@ -14,6 +14,7 @@ class GenerationPolicy:
     class_conditioned: bool = False
     cluster_conditioned: bool = False
     categorical_displacement: bool = True
+    ambient_displacement: bool = False
 
     def validate(self):
         if self.method not in {"smote", "displacement"}:
@@ -27,5 +28,9 @@ class GenerationPolicy:
             raise ValueError("lambda_range must be ordered as (low, high)")
         if not isinstance(self.categorical_displacement, bool):
             raise ValueError("categorical_displacement must be a bool")
+        if not isinstance(self.ambient_displacement, bool):
+            raise ValueError("ambient_displacement must be a bool")
+        if self.ambient_displacement and self.method != "displacement":
+            raise ValueError("ambient_displacement requires method='displacement'")
         return self
 

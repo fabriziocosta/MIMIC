@@ -1079,6 +1079,7 @@ class MIMIC(BaseEstimator, TransformerMixin):
 
     def _sample_once(self, n_samples, condition, return_trace, privacy_filter):
         check_is_fitted(self, "train_embeddings_")
+        self.policy_.validate()
         if isinstance(n_samples, (bool, np.bool_)):
             raise ValueError("n_samples must be a non-negative integer")
         try:
@@ -1115,7 +1116,9 @@ class MIMIC(BaseEstimator, TransformerMixin):
         )
 
         H_new = np.vstack(synth_embeddings)
-        if self.generation_decode_mode_ == "joint":
+        if self.policy_.ambient_displacement:
+            X_new = self._decode_ambient_displacements(traces, condition=condition)
+        elif self.generation_decode_mode_ == "joint":
             X_new = self._decode_joint_embeddings(H_new)
         elif self.generation_decode_mode_ == "energy_joint":
             X_new, decoder_traces = self._decode_energy_joint_embeddings(
@@ -1128,7 +1131,7 @@ class MIMIC(BaseEstimator, TransformerMixin):
             for column, value in condition.items():
                 if column in X_new.columns:
                     X_new[column] = value
-        if self.generation_decode_mode_ == "factorised":
+        if self.generation_decode_mode_ == "factorised" and not self.policy_.ambient_displacement:
             X_new, cell_traces = self._sample_factorised_decoded(
                 H_new,
                 X_new,
@@ -1142,6 +1145,7 @@ class MIMIC(BaseEstimator, TransformerMixin):
             self.generation_decode_mode_ != "energy_joint"
             and self.policy_.method == "displacement"
             and getattr(self.policy_, "categorical_displacement", False)
+            and not self.policy_.ambient_displacement
         ):
             gate_rng = np.random.default_rng(np.random.SeedSequence(self.random_state).spawn(1)[0])
             traces = self._apply_categorical_displacement(
@@ -1150,6 +1154,47 @@ class MIMIC(BaseEstimator, TransformerMixin):
         X_new = self._restore_sample_schema(X_new)
         if return_trace:
             return X_new, pd.DataFrame(traces)
+        return X_new
+
+    def _decode_ambient_displacements(self, traces, *, condition=None):
+        """Apply latent-selected A/B/C moves directly to observed feature values."""
+        fixed_columns = set(condition or {})
+        rng = np.random.default_rng(np.random.SeedSequence(self.random_state))
+        rows = []
+        for trace in traces:
+            anchor_pos = int(trace["anchor_position"])
+            from_pos = int(trace["displacement_from_position"])
+            to_pos = int(trace["displacement_to_position"])
+            probability = float(np.clip(trace["lambda"], 0.0, 1.0))
+            row = self.train_X_.iloc[anchor_pos][self.model_columns_].copy()
+            categorical_switches = []
+            for column in self.regression_columns_:
+                if column in fixed_columns:
+                    continue
+                a = self.train_X_.iloc[anchor_pos][column]
+                b = self.train_X_.iloc[from_pos][column]
+                c = self.train_X_.iloc[to_pos][column]
+                if pd.notna(a) and pd.notna(b) and pd.notna(c):
+                    row[column] = float(a) + probability * (float(c) - float(b))
+            if self.policy_.categorical_displacement:
+                for column in self.classification_columns_:
+                    if column in fixed_columns:
+                        continue
+                    a = self.train_X_.iloc[anchor_pos][column]
+                    b = self.train_X_.iloc[from_pos][column]
+                    c = self.train_X_.iloc[to_pos][column]
+                    if _same_categorical_value(a, b) and rng.random() < probability:
+                        row[column] = c
+                        if not _same_categorical_value(a, c):
+                            categorical_switches.append(column)
+            rows.append(row)
+            trace["ambient_displacement_applied"] = True
+            trace["categorical_displacement_applied"] = bool(self.policy_.categorical_displacement)
+            trace["categorical_switches"] = categorical_switches
+        X_new = pd.DataFrame(rows, columns=self.model_columns_)
+        for column, value in (condition or {}).items():
+            if column in X_new.columns:
+                X_new[column] = value
         return X_new
 
     def _apply_categorical_displacement(self, X_new, traces, *, condition, rng):
@@ -1365,12 +1410,15 @@ class MIMIC(BaseEstimator, TransformerMixin):
                 "displacement_to_index": self.train_index_[to_pos],
                 "restriction": "basic",
             }
-            if getattr(self.policy_, "categorical_displacement", False):
-                trace.update(
-                    anchor_position=anchor_pos,
-                    displacement_from_position=from_pos,
-                    displacement_to_position=to_pos,
-                )
+            trace.update(
+                anchor_position=anchor_pos,
+                displacement_from_position=from_pos,
+                displacement_to_position=to_pos,
+            )
+            if self.policy_.ambient_displacement:
+                trace["displacement_space"] = "ambient"
+            else:
+                trace["displacement_space"] = "latent"
             sources = {anchor_pos, from_pos, to_pos}
         return h_new, trace, sources
 

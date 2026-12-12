@@ -5,6 +5,15 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-12
+
+### Added
+
+- Combine energy-score joint decoding with iterative synthesis and its optional
+  ancestor and mixed-distance rejection filters.
+- Allow latent-selected displacements to be applied directly to observed
+  features with the optional ambient displacement policy.
+
 ## [0.2.8] - 2026-12-11
 
 ### Added

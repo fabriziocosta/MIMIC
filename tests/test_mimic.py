@@ -1493,6 +1493,51 @@ def test_categorical_aware_displacement_is_applied_by_sample():
         assert generated.iloc[int(row["sample_index"])]["category"] == expected
 
 
+def test_ambient_displacement_uses_latent_selected_neighbors_and_raw_values():
+    df = pd.DataFrame(
+        {
+            "x": np.arange(16, dtype=float),
+            "y": np.arange(16, dtype=float) ** 2,
+            "category": ["a", "a", "b", "b"] * 4,
+            "label": ["minority"] * 8 + ["majority"] * 8,
+        }
+    )
+    model = MIMIC(
+        columns={"regression": ["x", "y"], "classification": ["category", "label"]},
+        encoder=IdentityEncoder(),
+        decoder=IdentityDecoder(),
+        policy=GenerationPolicy(
+            method="displacement",
+            n_neighbors=3,
+            lambda_range=(1.0, 1.0),
+            ambient_displacement=True,
+        ),
+        n_bootstrap=1,
+        random_state=13,
+    ).fit(df)
+
+    generated, trace = model.sample(12, condition={"label": "minority"}, return_trace=True)
+    embedding_trace = trace.loc[trace["trace_type"].eq("embedding")]
+    assert embedding_trace["displacement_space"].eq("ambient").all()
+    assert embedding_trace["ambient_displacement_applied"].all()
+    assert embedding_trace["categorical_displacement_applied"].all()
+    assert generated["label"].eq("minority").all()
+    for _, record in embedding_trace.iterrows():
+        a = model.train_X_.iloc[int(record["anchor_position"])]
+        b = model.train_X_.iloc[int(record["displacement_from_position"])]
+        c = model.train_X_.iloc[int(record["displacement_to_position"])]
+        sample = generated.iloc[int(record["sample_index"])]
+        assert sample["x"] == a["x"] + (c["x"] - b["x"])
+        assert sample["y"] == a["y"] + (c["y"] - b["y"])
+        expected_category = c["category"] if a["category"] == b["category"] else a["category"]
+        assert sample["category"] == expected_category
+
+
+def test_ambient_displacement_requires_displacement_method():
+    with pytest.raises(ValueError, match="requires method='displacement'"):
+        GenerationPolicy(method="smote", ambient_displacement=True).validate()
+
+
 def test_identity_encoder_decoder_generation_uses_full_row_context():
     rng = np.random.default_rng(7)
     df = pd.DataFrame(
@@ -2097,6 +2142,17 @@ def test_energy_joint_mode_samples_correlated_rows_and_preserves_conditions():
     assert decoder_trace["noise_seed"].notna().all()
     assert set(first["outcome"]).issubset(set(df["outcome"]))
     assert np.isfinite(first[["age", "income"]].to_numpy(dtype=float)).all()
+
+    iterative, lineage, report = model.sample(
+        4, n_iterations=2, condition={"segment": "older"},
+        return_trace=True, return_identifiability=True,
+    )
+    assert iterative.shape == (4, 4)
+    assert iterative["segment"].eq("older").all()
+    assert report["generation_iteration"].tolist() == [1, 2]
+    assert report["n_samples"].tolist() == [4, 4]
+    assert lineage.loc[lineage["trace_type"].eq("embedding"), "ancestor_rank"].notna().all()
+    assert "categorical_displacement_applied" not in lineage
 
 
 def test_energy_joint_is_fifth_numeric_mode():

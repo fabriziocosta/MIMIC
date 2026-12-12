@@ -202,6 +202,7 @@ GenerationPolicy(
     n_neighbors=5,
     lambda_range=(0.25, 0.75),
     categorical_displacement=True,
+    ambient_displacement=False,
 )
 ```
 
@@ -209,6 +210,11 @@ For categorical features, displacement switches `A` to `C` independently per
 feature with probability `clip(lambda, 0, 1)` when that feature has `A == B`;
 otherwise it preserves `A`. Set `categorical_displacement=False` to use the
 legacy decoded categorical values.
+
+Set `ambient_displacement=True` with `method="displacement"` to select the
+anchor and its A/B/C neighbors from the learned embedding graph, then apply the
+displacement directly to observed regression values. Categorical features use
+the discrete rule above, and decoder outputs are not used for generated rows.
 
 ### `mode="identity"` / `mode=0`
 
