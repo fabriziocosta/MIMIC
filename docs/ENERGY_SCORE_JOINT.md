@@ -20,27 +20,21 @@ MIMIC separates three concerns:
 2. generate a new point in the resulting conditional-prediction geometry;
 3. decode that point back to a mixed-type row.
 
-For target (j), the neural presets form a target-excluded representation
+For target $j$, the neural presets form a target-excluded representation
 
-```text
-h_j = E_j(phi_-j(x, m))
-```
+$h_j = E_j(\phi_{-j}(x, m))$.
 
-and concatenate the feature blocks into
+The feature blocks are concatenated into
 
-```text
-H = [h_1 || ... || h_p].
-```
+$H = [h_1 \Vert \cdots \Vert h_p]$.
 
-The generation policy then produces a synthetic representation (H^*), for
-example by displacement,
+The generation policy then produces a synthetic representation $H^*$, for
+example by displacement:
 
-```text
-H* = H(A) + lambda (H(C) - H(B)).
-```
+$H^* = H(A) + \lambda\bigl(H(C) - H(B)\bigr)$.
 
 The current `factorised` decoder samples each feature from a fitted conditional
-sampler while keeping (H^*) fixed. This is useful and modular, but those
+sampler while keeping $H^*$ fixed. This is useful and modular, but those
 feature-wise conditionals are not required to be compatible with a single joint
 law. The current `joint` decoder shares a neural trunk across outputs, but it
 is deterministic and is trained with an average of per-target losses.
@@ -53,14 +47,13 @@ multivariate scoring rule.
 
 ### Conditional evidence
 
-As in the current `joint` mode, construct one evidence block for every target:
+As in the current `joint` mode, construct one evidence block for every target.
+For target $j$, its block is $e_j = c_j(H^*_{-j})$; all blocks are
+concatenated into
 
-```text
-e_j = c_j(H*_-j)
-e*  = [e_1 || ... || e_p].
-```
+$e^* = [e_1 \Vert \cdots \Vert e_p]$.
 
-For a categorical target, (e_j) contains class probabilities. For a numerical
+For a categorical target, $e_j$ contains class probabilities. For a numerical
 target, it may contain mixture weights, means, and scales from the conditional
 sampler. This keeps the final row generator grounded in MIMIC's target-excluded
 conditional predictions rather than replacing the MIMIC representation with an
@@ -68,23 +61,19 @@ unrelated latent code.
 
 ### Shared stochastic generator
 
-Let (epsilon) be shared row-level noise. A neural generator maps the
+Let $\epsilon$ be shared row-level noise. A neural generator maps the
 conditional evidence and noise to a latent output vector:
 
-```text
-z = G_omega(e*, epsilon).
-```
+$z = G_\omega(e^*, \epsilon)$.
 
-The same (epsilon) is available to all output heads. This is important:
+The same $\epsilon$ is available to all output heads. This is important:
 cross-feature dependence can be represented through shared stochastic variation
 instead of independent feature draws.
 
 Optionally, the generator may also predict a non-negative perturbation scale
-(sigma(e^*)) and use independent auxiliary noise (eta):
+$\sigma(e^*)$ and use independent auxiliary noise $\eta$:
 
-```text
-z_tilde = G_omega(e*, epsilon) + sigma(e*) * eta.
-```
+$\tilde{z} = G_\omega(e^*, \epsilon) + \sigma(e^*)\,\eta$.
 
 The auxiliary perturbation is primarily useful when discrete output links make
 the sample map discontinuous. It should be configurable rather than assumed to
@@ -92,11 +81,9 @@ be necessary for every implementation.
 
 ### Mixed-type output links
 
-Each feature receives a type-appropriate link (T_j):
+Each feature receives a type-appropriate link $T_j$:
 
-```text
-x*_j = T_j(z_tilde_j).
-```
+$x_j^* = T_j(\tilde{z}_j)$.
 
 The initial implementation should support the same two task families as MIMIC:
 
@@ -114,22 +101,14 @@ a final invariant check.
 
 ## Training objective
 
-For a training row (x_i), construct its MIMIC conditional evidence (e_i).
-Draw two independent generator noises and produce
+For a training row $x_i$, construct its MIMIC conditional evidence $e_i$.
+Draw two independent generator noises to obtain
 
-```text
-X_hat  ~ Q_omega(. | e_i)
-X_hat' ~ Q_omega(. | e_i).
-```
+$(\hat{X}_i, \hat{X}'_i) \sim Q_\omega(\cdot \mid e_i)^{\otimes 2}$.
 
 Train with the sample energy score
 
-```text
-L_ES = mean_i [
-    d(x_i, X_hat_i)
-    - 0.5 * d(X_hat_i, X_hat'_i)
-].
-```
+$L_{\mathrm{ES}} = \frac{1}{n}\sum_{i=1}^{n}\left[d(x_i, \hat{X}_i) - \frac{1}{2}d(\hat{X}_i, \hat{X}'_i)\right]$.
 
 The first term rewards generated rows that resemble the observed row. The
 second term rewards an appropriate amount of distributional spread and prevents
@@ -139,7 +118,7 @@ the objective from reducing to point prediction.
 
 A raw Euclidean norm is inappropriate when columns have different units and
 categorical encodings. The mode therefore needs an explicit mixed-type distance
-(d).
+$d$.
 
 The default proposal is to compute the score in a normalized output space:
 
@@ -160,7 +139,7 @@ so training, evaluation, persistence, and reproducibility use the same metric.
 ### More than two generated samples
 
 Two draws are sufficient for the basic unbiased pairwise estimator used above.
-An implementation may support (K > 2) samples per row and average the
+An implementation may support $K > 2$ samples per row and average the
 observation-to-sample and sample-to-sample terms. The default should remain
 small because generator memory grows with batch size times (K).
 
@@ -182,34 +161,19 @@ simplicity for coherent multivariate stochastic training.
 ## Generation
 
 The latent generation policy remains independent of the decoder. The normal
-MIMIC sampling path therefore becomes:
-
-```text
-training rows
-    |
-target-excluded feature encoders
-    |
-MIMIC embedding H
-    |
-SMOTE / displacement / future policy
-    |
-synthetic embedding H*
-    |
-conditional evidence e*
-    |
-G_omega(e*, epsilon)
-    |
-mixed-type links
-    |
-synthetic row
-```
+MIMIC sampling path runs from training rows through target-excluded feature
+encoders to the MIMIC embedding $H$. SMOTE, displacement, or a future latent
+policy then produces a synthetic embedding $H^*$, which yields conditional
+evidence $e^*$. The generator maps this evidence and shared noise to
+$G_\omega(e^*, \epsilon)$, and mixed-type output links produce the synthetic
+row.
 
 This separation is deliberate. Random noise is not asked to invent a row from
 scratch; it resolves uncertainty around a synthetic point already chosen in
 MIMIC's learned conditional geometry.
 
 For `n_samples=N`, each accepted synthetic embedding receives a fresh
-row-level noise draw. Repeated decoding of the same (H^*) should also be
+row-level noise draw. Repeated decoding of the same $H^*$ should also be
 possible internally for diagnostics of conditional spread.
 
 ## Missing data and fitting rows
@@ -267,7 +231,7 @@ feature-wise reports. Minimum evaluation should include:
 - univariate numeric and categorical fidelity, to catch failures hidden by an
   aggregate score;
 - pairwise dependence comparisons between held-out and synthetic rows;
-- repeated-decode variance at fixed (H^*);
+- repeated-decode variance at fixed $H^*$;
 - nearest-neighbour and privacy-filter diagnostics already used by MIMIC.
 
 Comparisons against `factorised` and deterministic `joint` should use the
@@ -314,7 +278,7 @@ correlation structure of the joint draw.
 Tests cover that:
 
 - the same seed reproduces the same generated rows;
-- different seeds can produce different rows at fixed (H^*);
+- different seeds can produce different rows at fixed $H^*$;
 - categorical outputs are always valid fitted classes;
 - numerical outputs are returned on original scales;
 - conditions are preserved exactly;
