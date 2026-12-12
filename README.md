@@ -27,6 +27,8 @@ feature from the rest of the row.
   environment setup, code map, tests, and release pointers.
 - **Looking for design details?** Read the [white paper](docs/WHITEPAPER.md)
   or the [implementation notes](docs/IMPLEMENTATION.md).
+- **Exploring distributional joint decoding?** See the proposed
+  [energy-score joint mode](docs/ENERGY_SCORE_JOINT.md).
 - **Need the preset equations?** See the
   [mathematical mode reference](docs/MODES.md) for identity, direct, factorised,
   and joint decoding.

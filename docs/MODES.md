@@ -2,7 +2,11 @@
 
 This page defines the four built-in `MIMIC(mode=...)` presets: `identity`,
 `direct`, `factorised`, and `joint`. It describes the default preset
-components. Explicit `encoder`, `decoder`, `generation_decode_mode`, and
+components.
+
+A proposed fifth preset, `energy_joint`, adds stochastic joint decoding trained
+with an energy-score objective. It is **not implemented yet**; its design and
+acceptance criteria are specified in [Energy-score joint decoding](ENERGY_SCORE_JOINT.md). Explicit `encoder`, `decoder`, `generation_decode_mode`, and
 other constructor arguments can override parts of a preset; see the
 [implementation guide](IMPLEMENTATION.md#22-constructor).
 
