@@ -74,6 +74,118 @@ synthetic = model.sample(100)
 Higher capacity uses larger neural models and more training work. Start small,
 then increase it if model quality warrants the additional compute.
 
+### Repeat generation
+
+Use `n_iterations` to feed each generated batch into the next pass without
+refitting the model:
+
+```python
+synthetic_only = model.sample(100, n_iterations=4)
+mixed = model.sample(100, n_iterations=4, include_original=True)
+```
+
+Both calls start from the original training rows and return only the last
+100 generated rows. On later passes, the source pool is the previous 100 rows
+alone, or those 100 plus the original training rows with `include_original=True`.
+Earlier generated batches are never added to the pool. The count defaults to
+one; the switch defaults to off.
+
+The same options work in `mimic_data`, or at the command line:
+
+```bash
+mimic-data input.csv --n-iterations 4 --include-original
+```
+
+### Measure ancestor identifiability
+
+```python
+synthetic, report = model.sample(
+    100, n_iterations=4, include_original=True, return_identifiability=True
+)
+print(report)
+```
+
+```bash
+mimic-data input.csv --n-iterations 4 --include-original --identifiability-report ranks.csv
+```
+
+Each generated row follows its anchor A back to an original row. Choosing
+an original anchor starts that lineage at the original row. A displacement's
+other two sources do not change the anchor's ancestry.
+
+The diagnostic re-encodes the decoded rows at each pass and measures
+Euclidean distance to every original row in the fitted embedding space.
+Ancestor rank is one plus the number of original rows strictly closer;
+ties share the best rank. The report gives the mean rank and percentage
+whose ancestor ranks first for each pass. This exact scan can be expensive
+for large tables, so it is opt-in and uses bounded-size distance blocks.
+
+For internal debugging, enable both flags to receive
+`(synthetic, trace, report)`. The trace includes original ancestor row
+positions and index labels and, if requested, individual ranks. Keep the
+trace and the fitted model private; they can contain original record
+identifiers or data. This report measures only anchor recovery under one
+distance metric, not anonymity or recovery of all source rows. It is separate
+from the optional nearest-neighbor generation filter.
+
+### Reject generated rows with nearby anchors
+
+```python
+samples, report = model.sample(
+    100, n_iterations=4, exclude_ancestor_top_k=3, ancestor_max_retries=32,
+    return_identifiability=True
+)
+```
+
+`exclude_ancestor_top_k=None` is the default (off). With `3`, a candidate
+is discarded if its tracked original anchor ranks first, second, or third
+among all originals, counting ties at the cutoff as rejected. The check is
+on decoded rows after the final pass only, using their re-encoded distances.
+Rejected slots are redrawn from the same final-round source pool. The
+retry limit counts additional draws of the remaining slots; zero means only
+the initial batch is tried. If the limit is exhausted, the call raises an
+error with the counts instead of returning a short batch. The report shows
+final candidates, rejections, retry rounds, and the total decoded row count
+across all passes (not internal latent proposals). A trace keeps rejected
+attempts and maps accepted candidates to their output rows. This is separate
+from `privacy_filter`; neither alone guarantees privacy.
+
+```bash
+mimic-data input.csv --n-iterations 4 --exclude-ancestor-top-k 3 --ancestor-max-retries 32 --identifiability-report ranks.csv
+```
+
+### Require a minimum distance from every original
+
+```python
+samples, report = model.sample(
+    100, n_iterations=4, exclude_ancestor_top_k=3,
+    min_distance_k=2, distance_numeric_weight=0.5, return_identifiability=True,
+)
+```
+
+`min_distance_k=2` calibrates the floor to the mean distance from each
+original row to its second-nearest **other** original row. Each decoded
+candidate must be at least that far from **its closest original**, not just
+its second-nearest original or its known ancestor. Alternatively set
+`min_neighbor_distance` to a positive absolute floor in the same units.
+Both options default to off and are mutually exclusive.
+
+The distance combines root-mean-square Euclidean distance after standardizing
+regression columns using the training data, and the fraction of classification
+columns that differ (normalized Manhattan distance on one-hot columns).
+The default is half of each, or full weight on the available block if the
+other is absent. Numeric missing values use the training median; categorical
+missing values are treated as their own level. This is a separate metric
+from the fitted-space ancestor ranks. Both active checks must pass within
+one shared refill budget. The report includes the floor, achieved minimum
+distance, and rejection counts by filter, which can overlap. Exact
+calibration compares training rows pairwise; it can be expensive for large
+tables. The result is a distance guarantee in this metric, not anonymity.
+
+```bash
+mimic-data input.csv --n-iterations 4 --exclude-ancestor-top-k 3 --min-distance-k 2 --identifiability-report ranks.csv
+```
+
 ## 3. Choose column roles
 
 Every input column must be assigned to exactly one role:

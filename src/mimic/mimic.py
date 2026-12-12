@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields, is_dataclass
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime, timezone
 import json
 import operator
+from numbers import Real
 from pathlib import Path
 import sys
 import warnings
@@ -35,6 +36,8 @@ from .encoders import (
     SharedTargetEncoder,
 )
 from .policies import GenerationPolicy
+from .identifiability import ancestor_ranks, REPORT_COLUMNS
+from .distances import MixedRecordDistance
 from .neighbours import FastNeighborIndex
 
 
@@ -766,7 +769,315 @@ class MIMIC(BaseEstimator, TransformerMixin):
         check_is_fitted(self, "calibration_scores_")
         return pd.DataFrame(self.calibration_scores_)
 
-    def sample(self, n_samples: int, condition=None, return_trace: bool = False, privacy_filter=None):
+    def sample(
+        self,
+        n_samples: int,
+        condition=None,
+        return_trace: bool = False,
+        privacy_filter=None,
+        *,
+        n_iterations: int = 1,
+        include_original: bool = False,
+        return_identifiability: bool = False,
+        exclude_ancestor_top_k: int | None = None,
+        ancestor_max_retries: int = 32,
+        min_distance_k: int | None = None,
+        min_neighbor_distance: float | None = None,
+        distance_numeric_weight: float = 0.5,
+    ):
+        """Generate a final batch of synthetic rows with the fitted model.
+
+        The first iteration draws from the training rows. Later iterations
+        draw from the immediately previous synthetic batch, optionally mixed
+        with the original training rows. Encoders and decoders are not refit.
+        ``return_trace`` appends an internal, per-row anchor-lineage trace.
+        ``return_identifiability`` appends an aggregate DataFrame per iteration
+        with mean ancestor rank and the percentage tied for nearest. If both
+        are requested, return ``(samples, trace, report)`` and include each
+        row's rank in the trace. Ranks compare the final decoded rows from
+        each pass to all original training rows in the fitted embedding space.
+        ``exclude_ancestor_top_k=K`` rejects final decoded rows whose
+        original anchor is among their K nearest training rows (including
+        ties). None turns the filter off. After the last iteration, draw
+        fresh candidates from the same final-round source pool until the
+        batch is full. ``ancestor_max_retries`` limits additional draws
+        of the remaining slots (zero tries only the initial batch).
+        Raise if this budget is exhausted; no short batch is returned.
+        The optional report counts final decoded candidates, rejections,
+        retry rounds, and all decoded rows across the chain. The trace
+        retains rejected attempts and maps accepted candidates to output rows.
+        ``min_distance_k`` sets a final-row distance floor to the mean
+        distance from each original to its kth other original. Alternatively,
+        ``min_neighbor_distance`` sets a positive absolute floor. These use
+        exact mixed-type distances from decoded rows to every original.
+        A final row must pass both enabled checks. The distance combines
+        training-standardized Euclidean RMS with categorical mismatch
+        fraction, using ``distance_numeric_weight`` for the numeric block.
+        These filters are not a privacy guarantee.
+        """
+        check_is_fitted(self, "train_embeddings_")
+        if isinstance(n_iterations, (bool, np.bool_)):
+            raise ValueError("n_iterations must be a positive integer")
+        try:
+            n_iterations = operator.index(n_iterations)
+        except TypeError as exc:
+            raise ValueError("n_iterations must be a positive integer") from exc
+        if n_iterations < 1:
+            raise ValueError("n_iterations must be a positive integer")
+        if not isinstance(include_original, (bool, np.bool_)):
+            raise ValueError("include_original must be a bool")
+
+        if not isinstance(return_identifiability, (bool, np.bool_)):
+            raise ValueError("return_identifiability must be a bool")
+        if exclude_ancestor_top_k is not None:
+            if isinstance(exclude_ancestor_top_k, (bool, np.bool_)):
+                raise ValueError("exclude_ancestor_top_k must be None or a positive integer")
+            try:
+                exclude_ancestor_top_k = operator.index(exclude_ancestor_top_k)
+            except TypeError as exc:
+                raise ValueError("exclude_ancestor_top_k must be None or a positive integer") from exc
+            if exclude_ancestor_top_k < 1:
+                raise ValueError("exclude_ancestor_top_k must be None or a positive integer")
+        if min_distance_k is not None and min_neighbor_distance is not None:
+            raise ValueError("Choose min_distance_k or min_neighbor_distance, not both")
+        distance_enabled = min_distance_k is not None or min_neighbor_distance is not None
+        distance = None
+        distance_floor = None
+        if distance_enabled:
+            if min_neighbor_distance is not None and (
+                isinstance(min_neighbor_distance, (bool, np.bool_)) or not isinstance(min_neighbor_distance, Real)
+                or not np.isfinite(min_neighbor_distance) or min_neighbor_distance <= 0
+            ):
+                raise ValueError("min_neighbor_distance must be positive and finite")
+            distance = MixedRecordDistance(
+                self.train_X_, self.regression_columns_, self.classification_columns_,
+                numeric_weight=distance_numeric_weight,
+            )
+            distance_floor = (
+                distance.kth_distance_floor(min_distance_k)
+                if min_distance_k is not None else float(min_neighbor_distance)
+            )
+        filter_enabled = exclude_ancestor_top_k is not None or distance_enabled
+        if filter_enabled:
+            if isinstance(ancestor_max_retries, (bool, np.bool_)):
+                raise ValueError("ancestor_max_retries must be a non-negative integer")
+            try:
+                ancestor_max_retries = operator.index(ancestor_max_retries)
+            except TypeError as exc:
+                raise ValueError("ancestor_max_retries must be a non-negative integer") from exc
+            if ancestor_max_retries < 0:
+                raise ValueError("ancestor_max_retries must be a non-negative integer")
+        track_lineage = return_trace or return_identifiability or filter_enabled
+        if n_iterations == 1 and not track_lineage:
+            return self._sample_once(n_samples, condition, False, privacy_filter)
+
+        sampler = copy(self)
+        sampler._sampling_privacy_reference = self
+        original_count = len(self.train_X_)
+        sampler._sampling_original_count = original_count
+        originals = np.arange(original_count) if track_lineage else None
+        lineage = originals
+        traces, report_rows = [], []
+        n_generated_total = 0
+        seeds = np.random.SeedSequence(self.random_state) if n_iterations > 1 else None
+        if seeds is not None:
+            seeds.spawn(1)
+        for iteration in range(1, n_iterations + 1):
+            if iteration > 1:
+                sampler.random_state = int(seeds.spawn(1)[0].generate_state(1)[0])
+                if not return_identifiability:
+                    embeddings = sampler.transform(previous)
+                synthetic = previous.copy(deep=False)
+                synthetic.index = pd.Index(
+                    [("synthetic", iteration - 1, pos) for pos in range(len(previous))],
+                    tupleize_cols=False,
+                )
+                sampler._sampling_original_count = original_count if include_original else 0
+                if include_original:
+                    sampler.train_X_ = pd.concat([self.train_X_, synthetic], sort=False)
+                    sampler.train_embeddings_ = np.vstack([self.train_embeddings_, embeddings])
+                    if track_lineage:
+                        lineage = np.concatenate([originals, ancestors])
+                else:
+                    sampler.train_X_ = synthetic
+                    sampler.train_embeddings_ = embeddings
+                    if track_lineage:
+                        lineage = ancestors
+                sampler.train_index_ = sampler.train_X_.index
+                if len(sampler.train_X_) > 1:
+                    sampler.neighbour_index_ = sampler._fit_neighbours(sampler.train_embeddings_)
+
+            result = sampler._sample_once(n_samples, condition, track_lineage, privacy_filter)
+            previous, trace = result if track_lineage else (result, None)
+            if previous.empty:
+                break
+            if n_iterations > 1 and condition is not None and not set(condition).issubset(previous.columns):
+                raise ValueError("Iterative generation can only condition on modeled columns")
+            if filter_enabled and iteration == n_iterations:
+                previous, final_trace, stats = sampler._refill_final_filters(
+                    previous, trace, lineage, original=self, condition=condition,
+                    privacy_filter=privacy_filter, top_k=exclude_ancestor_top_k,
+                    max_retries=ancestor_max_retries, return_trace=return_trace,
+                    distance=distance, distance_floor=distance_floor,
+                    return_identifiability=return_identifiability,
+                )
+                if return_trace:
+                    if n_iterations > 1:
+                        final_trace = final_trace.assign(
+                            generation_iteration=iteration, source_pool_size=len(sampler.train_X_)
+                        )
+                    traces.append(final_trace)
+                if return_identifiability:
+                    report_rows.append(dict(
+                        generation_iteration=iteration,
+                        n_generated_total=n_generated_total + stats["n_candidates"],
+                        **stats,
+                    ))
+                break
+
+            n_generated_total += len(previous)
+            if track_lineage:
+                generated = trace["trace_type"].eq("embedding")
+                indices = trace.loc[generated, "sample_index"].to_numpy(dtype=int)
+                positions = trace.loc[generated, "anchor_position"].to_numpy(dtype=int)
+                ancestors = np.empty(len(previous), dtype=np.intp)
+                ancestors[indices] = lineage[positions]
+                if return_identifiability:
+                    embeddings = sampler.transform(previous)
+                    ranks = ancestor_ranks(embeddings, self.train_embeddings_, ancestors)
+                    row = {
+                        "generation_iteration": iteration,
+                        "n_samples": len(ranks),
+                        "mean_ancestor_rank": float(ranks.mean()),
+                        "ancestor_nearest_pct": float(100 * (ranks == 1).mean()),
+                    }
+                    if filter_enabled:
+                        row.update(n_candidates=len(ranks), n_rejected=0, n_retry_rounds=0,
+                                   n_generated_total=n_generated_total)
+                    report_rows.append(row)
+                if return_trace:
+                    trace["ancestor_position"] = pd.Series(pd.NA, index=trace.index, dtype="Int64")
+                    trace["ancestor_index"] = pd.Series(None, index=trace.index, dtype=object)
+                    trace.loc[generated, "ancestor_position"] = ancestors[indices]
+                    trace.loc[generated, "ancestor_index"] = self.train_index_.take(ancestors[indices]).to_numpy()
+                    if return_identifiability:
+                        trace["ancestor_rank"] = pd.Series(pd.NA, index=trace.index, dtype="Int64")
+                        trace.loc[generated, "ancestor_rank"] = ranks[indices]
+                    if n_iterations > 1:
+                        trace = trace.assign(generation_iteration=iteration, source_pool_size=len(sampler.train_X_))
+                    traces.append(trace)
+
+        output = [previous]
+        if return_trace:
+            output.append(pd.concat(traces, ignore_index=True) if traces else pd.DataFrame())
+        if return_identifiability:
+            columns = (
+                (*REPORT_COLUMNS, "n_candidates", "n_rejected", "n_retry_rounds", "n_generated_total")
+                if filter_enabled else REPORT_COLUMNS
+            )
+            if distance_enabled:
+                columns = (*columns, "distance_floor", "closest_original_distance_min",
+                           "closest_original_distance_mean", "n_rejected_by_distance",
+                           "n_rejected_by_ancestor")
+            output.append(pd.DataFrame(report_rows, columns=columns))
+        return tuple(output) if len(output) > 1 else previous
+
+    def _refill_final_filters(
+        self, batch, trace, lineage, *, original, condition, privacy_filter,
+        top_k, max_retries, return_trace, return_identifiability, distance, distance_floor,
+    ):
+        requested = remaining = len(batch)
+        if top_k is not None and top_k >= len(original.train_embeddings_):
+            raise ValueError(
+                f"Cannot fill the batch: exclude_ancestor_top_k={top_k} rejects every possible rank "
+                f"against {len(original.train_embeddings_)} training rows."
+            )
+        kept_batches, kept_ranks, traces = [], [], []
+        n_candidates, n_rejected_distance, n_rejected_ancestor = 0, 0, 0
+        kept_distances = []
+        need_ranks = top_k is not None or return_trace or return_identifiability
+        seeds = np.random.SeedSequence(self.random_state)
+        seeds.spawn(1)
+        for retry in range(max_retries + 1):
+            if retry:
+                self.random_state = int(seeds.spawn(1)[0].generate_state(1)[0])
+                batch, trace = self._sample_once(remaining, condition, True, privacy_filter)
+            if need_ranks:
+                generated = trace["trace_type"].eq("embedding")
+                ids = trace.loc[generated, "sample_index"].to_numpy(dtype=int)
+                positions = trace.loc[generated, "anchor_position"].to_numpy(dtype=int)
+                ancestors = np.empty(len(batch), dtype=np.intp)
+                ancestors[ids] = lineage[positions]
+                ranks = ancestor_ranks(self.transform(batch), original.train_embeddings_, ancestors)
+            ancestor_ok = ranks > top_k if top_k is not None else np.ones(len(batch), dtype=bool)
+            keep = ancestor_ok
+            if distance is not None:
+                closest = distance.nearest(batch)
+                distance_ok = np.isfinite(closest) & (closest >= distance_floor)
+                keep = ancestor_ok & distance_ok
+                n_rejected_distance += int((~distance_ok).sum())
+                n_rejected_ancestor += int((~ancestor_ok).sum())
+            count = int(keep.sum())
+            if count:
+                kept_batches.append(batch.iloc[keep])
+                if need_ranks:
+                    kept_ranks.append(ranks[keep])
+                if distance is not None:
+                    kept_distances.append(closest[keep])
+            if return_trace:
+                trace = trace.copy()
+                trace["ancestor_position"] = pd.Series(pd.NA, index=trace.index, dtype="Int64")
+                trace["ancestor_index"] = pd.Series(None, index=trace.index, dtype=object)
+                trace["ancestor_rank"] = pd.Series(pd.NA, index=trace.index, dtype="Int64")
+                trace.loc[generated, "ancestor_position"] = ancestors[ids]
+                trace.loc[generated, "ancestor_index"] = original.train_index_.take(ancestors[ids]).to_numpy()
+                trace.loc[generated, "ancestor_rank"] = ranks[ids]
+                sample_ids = trace["sample_index"].to_numpy(dtype=int)
+                output_index = pd.array([pd.NA] * len(batch), dtype="Int64")
+                output_index[keep] = np.arange(requested - remaining, requested - remaining + count)
+                if top_k is not None:
+                    trace["ancestor_filter_accepted"] = pd.array(ancestor_ok[sample_ids], dtype="boolean")
+                if distance is not None:
+                    trace["closest_original_distance"] = closest[sample_ids]
+                    trace["distance_filter_accepted"] = pd.array(distance_ok[sample_ids], dtype="boolean")
+                    trace["final_filters_accepted"] = pd.array(keep[sample_ids], dtype="boolean")
+                trace["output_index"] = output_index.take(sample_ids)
+                trace["ancestor_filter_retry"] = retry
+                trace["sample_index"] = sample_ids + n_candidates
+                traces.append(trace)
+            n_candidates += len(batch)
+            remaining -= count
+            if not remaining:
+                break
+        if remaining:
+            policy = "Ancestor filter" if distance is None else ("Distance filter" if top_k is None else "Final filters")
+            detail = "" if distance is None else (
+                f" Distance floor {distance_floor:.6g}: {n_rejected_distance} distance failures"
+                f" and {n_rejected_ancestor} ancestor failures (may overlap)."
+            )
+            raise ValueError(
+                f"{policy} kept {requested - remaining} of {requested} requested rows after "
+                f"generating {n_candidates} final candidates ({max_retries} retry rounds)."
+                f"{detail} Increase ancestor_max_retries, relax the enabled filters, or use more iterations."
+            )
+        stats = {
+            "n_samples": requested, "n_candidates": n_candidates, "n_rejected": n_candidates - requested,
+            "n_retry_rounds": retry,
+        }
+        if need_ranks:
+            ranks = np.concatenate(kept_ranks)
+            stats.update(mean_ancestor_rank=float(ranks.mean()),
+                         ancestor_nearest_pct=float(100 * (ranks == 1).mean()))
+        if distance is not None:
+            closest = np.concatenate(kept_distances)
+            stats.update(distance_floor=distance_floor, closest_original_distance_min=float(closest.min()),
+                         closest_original_distance_mean=float(closest.mean()),
+                         n_rejected_by_distance=n_rejected_distance, n_rejected_by_ancestor=n_rejected_ancestor)
+        return (pd.concat(kept_batches, ignore_index=True),
+                pd.concat(traces, ignore_index=True) if return_trace else None,
+                stats)
+
+    def _sample_once(self, n_samples, condition, return_trace, privacy_filter):
         check_is_fitted(self, "train_embeddings_")
         if isinstance(n_samples, (bool, np.bool_)):
             raise ValueError("n_samples must be a non-negative integer")
@@ -954,7 +1265,15 @@ class MIMIC(BaseEstimator, TransformerMixin):
                     anchor_candidates=anchor_candidates,
                     privacy_filter_enabled=True,
                 )
-                accepted, metrics = self._candidate_passes_privacy_filter(h_new, sources, privacy_filter)
+                reference = getattr(self, "_sampling_privacy_reference", self)
+                reference_sources = (
+                    sources if reference is self else {
+                        pos for pos in sources if pos < self._sampling_original_count
+                    }
+                )
+                accepted, metrics = reference._candidate_passes_privacy_filter(
+                    h_new, reference_sources, privacy_filter
+                )
                 trace.update(metrics)
                 trace["privacy_filter_accepted"] = bool(accepted)
                 if accepted:
@@ -1013,6 +1332,7 @@ class MIMIC(BaseEstimator, TransformerMixin):
         base_trace = {
             "trace_type": "embedding",
             "sample_index": sample_index,
+            "anchor_position": anchor_pos,
             "lambda": lam,
             "neighbour_mode": self.policy_.neighbour_mode,
             "condition": json.dumps(condition, sort_keys=True) if condition is not None else None,
@@ -2129,6 +2449,8 @@ class MIMIC(BaseEstimator, TransformerMixin):
         return int(rng.choice(candidates))
 
     def _training_neighbours_for(self, pos: int):
+        if len(self.train_X_) == 1:
+            return []
         index = self.neighbour_index_
         if hasattr(index, "training_neighbors"):
             return index.training_neighbors(pos)
@@ -2357,8 +2679,16 @@ def mimic_data(
     load_model=None,
     refit: bool = False,
     privacy_filter=None,
+    n_iterations: int = 1,
+    include_original: bool = False,
+    return_identifiability: bool = False,
+    exclude_ancestor_top_k: int | None = None,
+    ancestor_max_retries: int = 32,
+    min_distance_k: int | None = None,
+    min_neighbor_distance: float | None = None,
+    distance_numeric_weight: float = 0.5,
     **mimic_kwargs,
-) -> pd.DataFrame:
+) -> pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]:
     """Fit a default MIMIC model and return synthetic rows for ``df``.
 
     This is the smallest public interface for one-shot generation. By default
@@ -2367,7 +2697,8 @@ def mimic_data(
     defaults such as ``random_state`` or ``columns``. Pass ``save_model`` to
     persist a freshly fitted model, or ``load_model`` to sample from a fitted
     local artifact without retraining. Use ``refit=True`` to fit a fresh model
-    even when ``load_model`` is supplied.
+    even when ``load_model`` is supplied. Iteration, reporting, and
+    ``exclude_ancestor_top_k`` options are forwarded to :meth:`MIMIC.sample`.
     """
 
     if load_model is not None and not refit:
@@ -2377,7 +2708,18 @@ def mimic_data(
         model.fit(df)
         if save_model is not None:
             model.save(save_model)
-    return model.sample(len(df) if n_samples is None else n_samples, privacy_filter=privacy_filter)
+    return model.sample(
+        len(df) if n_samples is None else n_samples,
+        privacy_filter=privacy_filter,
+        n_iterations=n_iterations,
+        include_original=include_original,
+        return_identifiability=return_identifiability,
+        exclude_ancestor_top_k=exclude_ancestor_top_k,
+        ancestor_max_retries=ancestor_max_retries,
+        min_distance_k=min_distance_k,
+        min_neighbor_distance=min_neighbor_distance,
+        distance_numeric_weight=distance_numeric_weight,
+    )
 
 
 sample = mimic_data

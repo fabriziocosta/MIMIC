@@ -5,6 +5,64 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-11
+
+### Added
+
+- Reject final rows too close to any original using an exact mixed-type
+  distance and a calibrated or explicit floor. All enabled filters share
+  the same retry budget.
+
+## [0.2.7] - 2026-12-11
+
+### Added
+
+- Benchmark matched-size top-2, top-3, and top-4 ancestor exclusion with
+  refill, recovery metrics, and utility comparisons on the Adult holdout.
+
+## [0.2.6] - 2026-12-11
+
+### Changed
+
+- Refill final rows rejected by the optional ancestor filter until the requested
+  size is reached or the retry budget is exhausted. Report both the number of
+  decoded final candidates and the total across all passes.
+
+## [0.2.5] - 2026-12-11
+
+### Added
+
+- Optionally reject final synthetic records whose original anchor ranks
+  among their K nearest training records, with counts and no automatic refill.
+
+## [0.2.4] - 2026-12-11
+
+### Added
+
+- Compare synthetic-only and real-only training at matched sizes in the Adult
+  benchmark, with a separate replacement-gap plot and CSV columns.
+
+## [0.2.3] - 2026-12-11
+
+### Added
+
+- Add an Adult notebook comparing extra real and synthetic training data, with
+  smoke and full profiles and plots of utility versus ancestor recovery.
+
+## [0.2.2] - 2026-12-11
+
+### Added
+
+- Follow the anchor's original ancestor across generation passes and optionally
+  report exact mean ancestor rank and nearest-ancestor percentage per pass.
+
+## [0.2.1] - 2026-12-11
+
+### Added
+
+- Iterative generation via `MIMIC.sample`, `mimic_data`, and the CLI. Each iteration
+  draws from only the preceding batch, optionally mixed with the original rows.
+
 ## [0.2.0] - 2026-11-23
 
 ### Added
