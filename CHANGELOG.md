@@ -5,6 +5,10 @@ from the section matching the package version and release tag.
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-12
+
+- Renumber the Energy Score notebook to 07 and repair its cell line breaks.
+
 ## [0.2.9] - 2026-12-12
 
 ### Added

@@ -405,6 +405,8 @@ generation, oversampling, traceability, and alternative encoder/decoder choices.
 
 The [Adult utility versus ancestor recovery notebook](notebooks/06_adult_utility_identifiability.ipynb) compares equally sized real and synthetic augmentation on a fixed official test split, with smoke and full profiles.
 
+The [Energy Score notebook](notebooks/07_energy_score_joint.ipynb) smoke-tests joint decoding on mixed tabular data.
+
 ## Versioning
 
 The package follows Semantic Versioning while its API is evolving. See
